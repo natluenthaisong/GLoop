@@ -226,7 +226,9 @@ the installed library without saving anything, and `--switch-timing a.mp4 b.mp4 
 reports how long rapid clip switching takes until the last clip is ready.
 `--ui-test --ui-test-file a.mp4 … --ui-test-snapshots DIR` opens a test library and
 answers `request-<name>` files in `DIR` with window snapshots and `cmd-*` files
-with key, click, drag and menu commands (see `runUICommand` in `main.swift`).
+with key, click, drag, menu, window, appearance, state and record commands (see
+`runUICommand` in `main.swift`); `record 6.8 30` writes timestamped frames for a
+demo video, and `--ui-test-library` shows the saved library read-only.
 Setting `GLOOP_SUPPORT_DIR=/path/to/copy` runs the app against a copy of the data
 folder so personal settings and history stay untouched. A muted integration check requires a local video
 with at least two seconds of audio:

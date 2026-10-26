@@ -101,6 +101,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     /// Shown instead of "Ready" once the next clip's audio loads, for example after a pasted link.
     var readyNotice: String?
     lazy var updater = Updater(app: self)
+    var uiSnapshotFolder: URL?
+    var uiRecorder: Timer?
     var updateInstalledForTest = false
     var missingPaths = Set<String>()
     var audioBusy = false
@@ -176,7 +178,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         let legacyState = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Riff Practice/State.json")
         let loadState = FileManager.default.fileExists(atPath: stateURL.path) ? stateURL : legacyState
-        if !uiTest && !smoke && !switchTiming && FileManager.default.fileExists(atPath: loadState.path) {
+        // --ui-test-library shows the saved library read-only (saving stays disabled in --ui-test).
+        let readLibrary = !uiTest || ProcessInfo.processInfo.arguments.contains("--ui-test-library")
+        if readLibrary && !smoke && !switchTiming && FileManager.default.fileExists(atPath: loadState.path) {
             do { saved = try StateStore.load(loadState) }
             catch {
                 let backup = loadState.deletingPathExtension().appendingPathExtension("backup.json")
@@ -225,6 +229,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         if uiTest, let i = ProcessInfo.processInfo.arguments.firstIndex(of: "--ui-test-snapshots"), i+1 < ProcessInfo.processInfo.arguments.count {
             // Hands-on checks: a request file named <name> in this folder produces <name>.png of the key window.
             let folder = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[i+1],isDirectory: true)
+            uiSnapshotFolder = folder
             Timer.scheduledTimer(withTimeInterval: 0.2,repeats: true) { [weak self] _ in
                 guard let self, let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
                 for name in names.sorted() {
@@ -1046,9 +1051,17 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         case "type": for character in parts.dropFirst().joined(separator: " ") { keys(0,String(character),[]) }
         case "click" where parts.count >= 3: let p = point(parts[1],parts[2]); mouse(.leftMouseDown,p); mouse(.leftMouseUp,p)
         case "drag" where parts.count >= 5:
+            // An optional sixth value spreads the drag over that many seconds, as a hand would.
             let from = point(parts[1],parts[2]), to = point(parts[3],parts[4]); mouse(.leftMouseDown,from)
-            for step in 1...8 { let f = Double(step)/8; mouse(.leftMouseDragged,NSPoint(x: from.x+(to.x-from.x)*f,y: from.y+(to.y-from.y)*f)) }
-            mouse(.leftMouseUp,to)
+            let seconds = parts.count > 5 ? Double(parts[5]) ?? 0 : 0, steps = seconds > 0 ? Int(seconds*60) : 8
+            func at(_ step: Int) -> NSPoint { let f = Double(step)/Double(steps); return NSPoint(x: from.x+(to.x-from.x)*f,y: from.y+(to.y-from.y)*f) }
+            if seconds > 0 {
+                var step = 0
+                let timer = Timer.scheduledTimer(withTimeInterval: seconds/Double(steps),repeats: true) { timer in
+                    step += 1; if step < steps { mouse(.leftMouseDragged,at(step)) } else { timer.invalidate(); mouse(.leftMouseDragged,to); mouse(.leftMouseUp,to) }
+                }
+                RunLoop.main.add(timer,forMode: .common)
+            } else { for step in 1...steps { mouse(.leftMouseDragged,at(step)) }; mouse(.leftMouseUp,to) }
         case "menu" where parts.count >= 2:
             var menu = NSApp.mainMenu; var item: NSMenuItem?
             for title in parts.dropFirst().joined(separator: " ").split(separator: ">") {
@@ -1057,14 +1070,42 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             }
             fputs("UI menu: \(item?.title ?? "not found")\n",stderr)
             if let item, let action = item.action { NSApp.sendAction(action,to: item.target,from: item) }
+        case "window" where parts.count >= 3: target.setContentSize(NSSize(width: Double(parts[1]) ?? 1440,height: Double(parts[2]) ?? 860)); target.center()
+        case "appearance" where parts.count >= 2: applyAppearance(choice: ["system": 0,"dark": 1,"light": 2][parts[1]] ?? 1)
+        case "state":
+            // Loop markers, speed and playback position, for aligning recordings with audio.
+            let text = "a=\(prefs.a) b=\(prefs.b.map { String($0) } ?? "nil") speed=\(prefs.speed) playing=\(isPlaying) position=\(position()) now=\(now)\n"
+            if let folder = uiSnapshotFolder { try? Data(text.utf8).write(to: folder.appendingPathComponent("state.txt")) }
+        case "record" where parts.count >= 3:
+            // Captures the key window at <fps> for <seconds> into frames/, with a timestamp per frame.
+            guard let folder = uiSnapshotFolder else { return }
+            let frames = folder.appendingPathComponent("frames",isDirectory: true)
+            try? FileManager.default.createDirectory(at: frames,withIntermediateDirectories: true)
+            let seconds = Double(parts[1]) ?? 5, fps = Double(parts[2]) ?? 30, start = now, encode = DispatchQueue(label: "gloop.record")
+            var index = 0, log = "start \(start)\n"
+            uiRecorder?.invalidate()
+            uiRecorder = Timer.scheduledTimer(withTimeInterval: 1/fps,repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                let elapsed = self.now-start
+                if elapsed > seconds { timer.invalidate(); try? Data(log.utf8).write(to: frames.appendingPathComponent("timestamps.txt")); return }
+                guard let image = self.windowImage(NSApp.keyWindow ?? self.window!) else { return }
+                index += 1; log += String(format: "%05d %.4f\n",index,elapsed)
+                let file = frames.appendingPathComponent(String(format: "frame-%05d.png",index))
+                encode.async {
+                    guard let destination = CGImageDestinationCreateWithURL(file as CFURL,UTType.png.identifier as CFString,1,nil) else { return }
+                    CGImageDestinationAddImage(destination,image,nil); CGImageDestinationFinalize(destination)
+                }
+            }
+            RunLoop.main.add(uiRecorder!,forMode: .common)
         default: break
         }
     }
+    func windowImage(_ target: NSWindow) -> CGImage? {
+        CGWindowListCreateImage(.null,.optionIncludingWindow,CGWindowID(target.windowNumber),[.boundsIgnoreFraming,.bestResolution])
+    }
     func snapshot(_ target: NSWindow) -> Data? {
-        let id = CGWindowID(target.windowNumber)
-        let cg = CGWindowListCreateImage(.null,.optionIncludingWindow,id,[.boundsIgnoreFraming,.bestResolution])
         let image: NSImage
-        if let cg { image = NSImage(cgImage: cg,size: .zero) }
+        if let cg = windowImage(target) { image = NSImage(cgImage: cg,size: .zero) }
         else {
             guard let view = target.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
             view.cacheDisplay(in: view.bounds,to: rep); image = NSImage(size: view.bounds.size); image.addRepresentation(rep)
