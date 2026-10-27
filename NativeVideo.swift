@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import AVFoundation
 
 enum VideoState { case stopped, playing, paused, ended, failed }

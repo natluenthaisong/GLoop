@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SOURCES = ['NativeVideo.swift', 'ReleaseTests.swift', 'PracticeCore.swift', 'PracticeHandoff.swift', 'VideoDownload.swift', 'BPMDetector.swift', 'Metronome.swift',
-           'PracticeStats.swift', 'PracticeStatsUI.swift', 'PracticeStatsTests.swift', 'PitchTests.swift', 'Waveform.swift', 'WaveformTests.swift', 'ACPClient.swift', 'AITrim.swift', 'AITrimUI.swift', 'ACPTests.swift', 'GaplessAudio.swift', 'GLoopUI.swift', 'Updater.swift', 'main.swift']
+           'PracticeStats.swift', 'PracticeStatsUI.swift', 'PracticeStatsTests.swift', 'PitchTests.swift', 'WaveformModel.swift', 'Waveform.swift', 'WaveformTests.swift', 'ACPClient.swift', 'AITrim.swift', 'AITrimUI.swift', 'ACPTests.swift', 'GaplessAudio.swift', 'GLoopUI.swift', 'Updater.swift', 'main.swift']
 
 
 def main():
