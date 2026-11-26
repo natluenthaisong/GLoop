@@ -15,6 +15,8 @@ final class NativeVideo {
     var time: Double { let s = av.currentTime().seconds; return s.isFinite ? max(0, s) : 0 }
     var duration: Double { let s = av.currentItem?.duration.seconds ?? 0; return s.isFinite ? max(0, s) : 0 }
     var hasVideo: UInt32 { layer.isReadyForDisplay ? 1 : 0 }
+    /// The item can be played and sought. Unlike `isPlaying`, pausing does not change it.
+    var isReady: Bool { av.currentItem?.status == .readyToPlay }
     var state: VideoState {
         if av.currentItem?.status == .failed { return .failed }
         if ended { return .ended }
@@ -54,14 +56,15 @@ enum NativeAudio {
         func take() -> Result<T, Error>? { lock.lock(); defer { lock.unlock() }; return result }
     }
     // Call on the decoder/import worker queue (or a headless test), never UI callbacks.
+    static var timeout = 30.0
     private static func load<T>(_ operation: @escaping () async throws -> T) throws -> T {
         let semaphore = DispatchSemaphore(value: 0), box = Loaded<T>()
         let task = Task.detached {
             do { box.store(.success(try await operation())) } catch { box.store(.failure(error)) }
             semaphore.signal()
         }
-        guard semaphore.wait(timeout: .now() + 30) == .success, let result = box.take() else {
-            task.cancel(); throw BPMError.message("Reading this video timed out. Try a local MP4/MOV copy.")
+        guard semaphore.wait(timeout: .now() + timeout) == .success, let result = box.take() else {
+            task.cancel(); throw ClipAudioLoad.TimedOut()
         }
         return try result.get()
     }

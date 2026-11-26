@@ -48,8 +48,8 @@ final class Updater {
     static func trusted(_ url: URL) -> Bool { url.scheme == "https" || (allowLocalFeed && url.scheme == "file") }
     static var current: ReleaseVersion { ReleaseVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0") ?? ReleaseVersion("0")! }
     static var automatic: Bool {
-        get { UserDefaults.standard.object(forKey: automaticKey) as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: automaticKey) }
+        get { appDefaults.object(forKey: automaticKey) as? Bool ?? true }
+        set { appDefaults.set(newValue, forKey: automaticKey) }
     }
     weak var app: PlayerApp?
     var busy = false
@@ -128,11 +128,11 @@ final class Updater {
             DispatchQueue.main.async {
                 guard let self, let app = self.app else { return }
                 self.busy = false
-                UserDefaults.standard.set(Date().timeIntervalSinceReferenceDate, forKey: Self.checkedKey)
+                appDefaults.set(Date().timeIntervalSinceReferenceDate, forKey: Self.checkedKey)
                 do {
                     if let error { throw error }
                     guard let data, (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true else { throw UpdateError.message("GitHub did not return the release list.") }
-                    let skipped = manual ? nil : UserDefaults.standard.string(forKey: Self.skippedKey)
+                    let skipped = manual ? nil : appDefaults.string(forKey: Self.skippedKey)
                     if let release = try Self.select(data, current: Self.current, skipping: skipped) { self.offer(release, manual: manual) }
                     else if manual { app.status.stringValue = "GLoop \(Self.current) is up to date."; self.inform("GLoop is up to date", "Version \(Self.current) is the newest release.") }
                 } catch {
@@ -156,7 +156,7 @@ final class Updater {
         alert.beginSheetModal(for: app.window) { [weak self] answer in
             switch answer {
             case .alertFirstButtonReturn: self?.install(release)
-            case .alertThirdButtonReturn: UserDefaults.standard.set(release.tag, forKey: Self.skippedKey); app.status.stringValue = "Skipped GLoop \(release.version). Check for Updates… shows it again."
+            case .alertThirdButtonReturn: appDefaults.set(release.tag, forKey: Self.skippedKey); app.status.stringValue = "Skipped GLoop \(release.version). Check for Updates… shows it again."
             default: app.status.stringValue = "Ready"
             }
         }

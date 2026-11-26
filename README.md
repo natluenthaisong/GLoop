@@ -18,6 +18,7 @@ and repeat it at your chosen speed.
 - Local practice time, completed loops, speed history and manual clean marks with Undo.
 - Optional ACP agent connection for trim suggestions, with opt-in loop audio sharing.
 - Export the current loop to a separate MP4 at original speed and pitch.
+- Record & Compare (3.9 development build): USB guitar takes, local comparison, trimmed audio/video export and experimental single-note trainers.
 - Dark, light and system appearance.
 - Paste a YouTube link (⌘V, ⌘L or File → Open YouTube Link…, or drop it on the
   video) to download the video into the library and loop it. A link with a time
@@ -89,6 +90,48 @@ An optional local library JSON can be supplied with `--library Library.local.jso
 It is an array of objects with `title`, `song`, absolute `path`, and `duration`
 (in seconds) fields. Local libraries and media are excluded by `.gitignore`.
 
+## Getting started (3.11 development build)
+
+On the **Start practicing** screen, choose **Play this section** (or press
+**Return**) to play the remembered section with its saved settings. Choose
+**Choose another section…** to browse the library by song or lesson. If the library is empty,
+choose **Open a video…**; **Locate video…** appears when a saved video is missing.
+
+In the player, set **Speed** on the right to a comfortable pace. Drag across
+the waveform and turn on **Repeat** to practice a short phrase. Use **Set up a
+session…** on Start for a 10- or 20-minute routine, or **Open recorder…** to
+record and compare a take. Without a video, the recorder opens a built-in trainer.
+
+Choose **Go to player** to skip Start, or uncheck **Show this screen when GLoop
+opens** to skip it on later launches. **Start** in the library or **⌘1** returns
+to the screen and pauses playback. **⌘F** searches sections, **⌘K** opens Practice
+Session, and **⌘R** opens Record & Compare. These instructions describe the local
+development build; the public download above remains the existing release.
+
+### Find a section in the Library
+
+Press **⌘2**, choose **View → Library**, or use **Browse library…** in the player.
+Choose a song or lesson on the left, then a section on the right. Counts beside
+songs reflect the current search and collection. Library first opens at your
+current or remembered song; choose **All songs** to browse everything.
+
+Search words in any order, such as `puppets intro`. Search ignores case and
+accents and checks both song and section titles. Typing a search or changing
+**All sections / Favorites / Recently opened** returns the song scope to
+**All songs**. Click the star beside a section to add or remove a local favorite.
+**Recently opened** shows up to 50 unique clips from local open history and
+practice history; favorites and recent opens are remembered between launches.
+
+Press **Return**, double-click a section, or choose **Open section** to load it
+paused with its saved settings. Press **Space** in the player to begin. Browsing
+pauses playback; **Back** returns to Start or the player. **⌘F** focuses search,
+and **Down** from search moves into the sections. If a video is missing, use
+**Open video…** to open it from its new location. Empty lists explain how to
+find or add sections. During recording or export, Library access returns to
+Record & Compare so the active target stays protected.
+
+Library search/order/filter checks: `dist/GLoop.app/Contents/MacOS/GLoop --library-test`.
+
 ## AI trim
 
 **Ask AI…** connects to a separately installed ACP agent. Ask for a loop boundary,
@@ -154,6 +197,8 @@ Space to restart. Video and metronome volume are independent.
 | Command + V | Paste a YouTube link to download it (when no text field is active) |
 | Control + Command + F | Full screen |
 | Command + J | Practice stats |
+| Command + K | Guided practice session |
+| Command + R | Record & Compare |
 
 With Full Keyboard Access, a focused button, slider or menu keeps Space and the
 arrow keys; the shortcuts above apply when the player itself has focus.
@@ -214,6 +259,7 @@ dist/GLoop.app/Contents/MacOS/GLoop --handoff-test
 dist/GLoop.app/Contents/MacOS/GLoop --state-test
 dist/GLoop.app/Contents/MacOS/GLoop --stats-test
 dist/GLoop.app/Contents/MacOS/GLoop --pitch-test
+dist/GLoop.app/Contents/MacOS/GLoop --takes-test
 dist/GLoop.app/Contents/MacOS/GLoop --media-test /absolute/path/to/test.mp4
 dist/GLoop.app/Contents/MacOS/GLoop --bpm-test
 dist/GLoop.app/Contents/MacOS/GLoop --metronome-test
@@ -259,3 +305,167 @@ personal build paths and external shared-library dependencies. Only the app,
 installation instructions, license and dependency notices go into the ZIP.
 The `--public` option additionally requires Developer ID signing, a valid stapled
 notarization ticket and Gatekeeper acceptance. See [release checks](docs/RELEASE.md).
+
+## Practice several sections together
+
+Choose **Join sections…** above the library (or **File → Join Sections…**).
+Choose a song, the first section and the last section, then **Create clip**.
+GLoop joins every section between them in library order and opens the new clip.
+Use Repeat to loop the whole passage, or turn Repeat off to play it once.
+Auto speed increases after each complete passage.
+
+The new MP4 is saved in `~/Movies/GLoop/Joined Sections` and added to the library.
+Original clips, per-clip settings and practice history stay unchanged. Joining
+uses complete clips, not their saved A/B selections. The new clip starts with
+the first section's speed, pitch and repeat settings; its metronome starts off
+so you can align it to the new passage. Joined clips have their own stats.
+
+Select sections from the same source with matching video size and orientation,
+up to 20 minutes total. One media file avoids loading pauses between sections;
+any silence or musical discontinuity already in the source cuts remains.
+No additional tools or downloads are required.
+
+### Building speed with clean plays
+
+Choose **Speed → Progression → After clean plays**. Complete a loop, then click **Played cleanly** (or press **C**) if you played it accurately. Five distinct clean marks at the current speed and A–B range earn a **+1 percentage point** increase when the next loop starts, up to 100%. If the play limit has been reached, the increase applies on Replay.
+
+Clean-play progression is your own assessment; this feature does not listen to or grade your guitar. Use **Reset count** after a mistake, or **Too fast −5%** to lower the speed and start a new count. Undo retracts a clean mark and cancels a pending increase; it does not reverse an increase already applied. Switching clip, changing the loop, pitch, speed, or progression mode resets credit. Mode and speed are saved per clip; the count starts fresh each session. Existing practice stats remain saved.
+
+**Manual** and **Every loop** remain available. Every loop retains the +1% and +5% options. Metronome tempo follows playback speed in all modes.
+
+Clean progression checks: `dist/GLoop.app/Contents/MacOS/GLoop --self-test`; playback integration: `--smoke-clean --smoke-file /absolute/path/to/fixture.mp4` (use `GLOOP_SUPPORT_DIR` for isolated reports).
+
+### Guided practice and progress checks
+
+Open **Session…** in the player or press **⌘K**. Choose a 20-minute routine
+(2 minutes warming up, 6 on one phrase, 6 connecting sections, 6 playing for
+enjoyment), or a 10-minute routine (1 + 3 + 3 + 3). Only active playback counts.
+Each stage stops its clock at the goal; choose Next stage and Resume when ready.
+You can end early and keep the actual time. Closing the window pauses the clock.
+An unfinished session reopens paused after restarting GLoop.
+
+For a baseline, select a short A–B phrase and start **Five-take check**. GLoop
+holds the current speed, pauses after each full take, and waits for your Clean
+or Needs work rating. Play next take starts again at A. Five ratings save one
+result, compared only with checks of the same clip, markers, speed and pitch.
+The first baseline stays visible alongside recent results. Check ratings are final; the player’s Undo applies only to ordinary clean marks. The highest speed with five clean ratings is also shown. These are self-ratings,
+not audio analysis. Changing the clip, markers, speed or pitch cancels an
+unfinished check. Your saved progression setting resumes after the check.
+
+History is local in `GuidedPractice.json`, separate from the library, clip
+settings and existing practice stats. Unknown or unreadable history is kept
+unchanged and reported rather than overwritten. A previous save is retained
+as a backup. Guided practice uses no microphone, account or network service; Record & Compare is a separate feature.
+
+Guided-practice model/persistence checks: `dist/GLoop.app/Contents/MacOS/GLoop --guided-test`.
+
+## Record & Compare (3.9 development build)
+
+Press **⌘R** or choose **View → Record & Compare…**. Select **Current video phrase**
+to use the player’s A–B range, speed and pitch. Choose your USB guitar input in
+**Input**, then **Record one phrase** and allow microphone access when macOS
+asks. If access is denied, enable GLoop under **System Settings → Privacy &
+Security → Microphone**. Use **Refresh inputs** after connecting a device.
+
+The reference plays once after a one-second ready period. Its duration must be
+at most two minutes **at the selected speed**; slow practice may require a
+shorter A–B range. Reference volume is independent of the captured guitar.
+Practice audio uses the Mac’s selected output; GLoop adds no live input monitoring.
+Watch the input meter and lower the USB recording level if it clips. **Stop**
+saves a partial take; interrupted takes can be replayed but are not scored.
+
+Select a saved take and listen to **Your guitar**, **Reference** or **Both**.
+The saved target shows the phrase boundaries, speed, pitch and input used for
+that recording. Guitar gain offers **1×, 2×, 4× and 8×** for listening and export,
+without modifying the original capture. Waveform heights are scaled separately.
+Set **Alignment (ms)** between −1000 and +1000 by listening and comparing the
+waveforms: **positive moves your recording earlier**. This saved correction
+also applies to analysis and export. Device latency is not calibrated automatically.
+
+For ordinary video phrases, the attack comparison is an experimental timing
+estimate. Drums and other instruments can hide or resemble guitar attacks;
+it is not a playing-accuracy score. Use listening as the primary comparison.
+
+### Export a take
+
+Set **Export from / to** within the saved take, then choose **Export audio…**
+for M4A or **Export for Facebook…** for a 720 × 720 H.264 MP4 with a title image.
+Exports contain your guitar by default. Check **Include practice audio in
+export** only if you want the reference mixed in. Gain and alignment are applied
+and an overly loud mix is reduced to avoid clipping.
+
+The export is a local file to review and upload yourself. GLoop never posts to
+Facebook, and the MP4 does not include the source lesson video. Existing export
+files are not overwritten; choose a new filename. Cancelling export keeps the take.
+
+### Single-note trainer
+
+Choose **Trainer: E minor string changes** or **Trainer: low E picking pulse**
+for original exercises with a synthesized reference, or use **Import note chart…**.
+Set trainer speed and follow the moving string/fret targets. Use a clean guitar
+signal. Experimental pitch and timing feedback appears **after** recording,
+with a ±80 ms timing window. Uncertain pitch detections remain ungraded.
+The trainer does not score chords, bends, fingering, muting or expression,
+and it does not automatically transcribe notes from a video.
+
+An imported JSON chart has this format:
+
+```json
+{
+  "version": 1,
+  "title": "Two-note practice",
+  "tuning": [64, 59, 55, 50, 45, 40],
+  "notes": [
+    {"time": 1.0, "duration": 0.35, "string": 5, "fret": 0},
+    {"time": 1.5, "duration": 0.35, "string": 5, "fret": 3}
+  ]
+}
+```
+
+`tuning` contains six MIDI pitches **high-to-low**. String `0` is the highest
+string and `5` the lowest; the display labels them 1–6. Times and durations are
+seconds at **100% speed**, adjusted for trainer playback. Supply 1–256 ordered,
+non-overlapping notes, with durations from 0.15 to 8 seconds and frets 0–24.
+Charts, including their half-second ending tail, must fit within two minutes;
+the recording must also fit within two minutes after slowing down.
+
+### Storage and verification
+
+Takes are stored under `~/Library/Application Support/GLoop/Takes/<UUID>`:
+`raw.caf` preserves the original capture, `reference.wav` preserves the rendered
+practice audio, and `take.json` stores phrase boundaries, speed, pitch, input,
+alignment and any trainer chart. **Show takes in Finder** opens the take library.
+Existing videos, clip settings, practice stats and guided five-take self-ratings
+are preserved; recorded feedback does not replace those self-ratings.
+
+`--takes-test` covers USB PCM channel conversion, generated chart pitches and timing, silence, wrong notes,
+delayed takes, manual alignment, speed/pitch rendering, metadata persistence,
+trimmed M4A/MP4 exports and overwrite protection. It also checks that failed or
+cancelled exports, a failed save and an unreadable take leave every take file
+byte-identical, and it runs the take analysis checks below.
+
+`--take-analysis-test` grades generated guitar-like audio whose true attack times and
+pitches are known: a re-picked ringing low E, an amp-driven signal over mains hum,
+known early and late notes, a fixed delay, rushed spacing, wrong pitches, a held note,
+silence, noise, hum alone, clipping and playing during the pre-roll. Timing is graded
+only for notes whose pick attack was found; the rest are listed as not graded, with
+the reason. A constant offset is reported as measured and never shifted away.
+`--take-analysis-sweep` prints how results change as hum approaches the playing level.
+`--analyze-take <take folder>` prints the report for one saved take without modifying it.
+Passing these generated cases does not show that human playing is graded accurately.
+
+`--load-test` covers the clip-audio retry used when macOS has not yet let GLoop read a
+file, dropping results for a clip that is no longer selected, and the recorder's
+phases and deadlines (`TakeSession.swift`). `--decode-timing <files…>` prints how long
+each file takes to decode.
+
+Tests can run against a copy of the data folder with `GLOOP_SUPPORT_DIR=<folder>`.
+Preferences then use a separate domain named after that folder instead of
+`local.gloop.player`. Implementation is in
+`TakeAudio.swift`, `TakeAnalysis.swift`, `TakeExport.swift`, `TakeUI.swift` and
+`TakeTests.swift`, with menu/test integration in `main.swift` and build/permission
+configuration in `build.py`.
+
+USB capture has been checked with an idle amp, not a human performance. Human
+playing accuracy remains unverified. The public download section describes the
+existing release; these 3.9 features are in the local development build.

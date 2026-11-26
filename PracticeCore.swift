@@ -5,6 +5,7 @@ struct Clip: Codable, Equatable {
     var song: String
     var path: String
     var duration: Double
+    var joinedFrom: [String]? = nil
 }
 struct ClipSettings: Codable {
     var speed: Double = 0.75
@@ -14,6 +15,7 @@ struct ClipSettings: Codable {
     var target: Int = 30
     var autoIncrease: Bool? = nil
     var speedStep: Int? = nil
+    var cleanProgression: Bool? = nil
     var metronomeEnabled: Bool? = nil
     var clickVolume: Double? = nil
     var beatAnchor: Double? = nil
@@ -22,7 +24,7 @@ struct ClipSettings: Codable {
     var bpmNote: String? = nil
     var pitchSemitones: Int? = nil
     var pitchShift: Int { min(12,max(-12,pitchSemitones ?? 0)) }
-    var nextLoopSpeed: Double { autoIncrease == true && speed < 1 ? min(1, (speed * 100 + Double(increasePoints)).rounded() / 100) : speed }
+    var nextLoopSpeed: Double { cleanProgression != true && autoIncrease == true && speed < 1 ? min(1, (speed * 100 + Double(increasePoints)).rounded() / 100) : speed }
 }
 struct SavedState: Codable {
     var settings: [String: ClipSettings] = [:]
@@ -42,6 +44,7 @@ extension ClipSettings {
             if copy.a >= max(0, duration - 0.15) { copy.a = 0 }
             if let b = copy.b { copy.b = min(duration, b); if copy.b! <= copy.a + 0.15 { copy.b = nil } }
         }
+        if copy.cleanProgression == true { copy.autoIncrease = false }
         copy.target = [0,5,10,30,50].contains(target) ? target : 30
         copy.speedStep = speedStep == 1 ? 1 : 5
         if let bpm, !bpm.isFinite || !(20...400).contains(bpm) { copy.bpm = nil; copy.metronomeEnabled = false }
@@ -147,3 +150,41 @@ func runCoreTests() {
     precondition(legacy.increasePoints == 5 && legacy.metronomeEnabled != true)
     print("PASS: 1% increments, legacy 5% default,  speed progression, cap, disabled mode, legacy settings, pitch persistence/bounds, repeat count, unlimited mode, single play, time parsing, and settings persistence")
 }
+
+/// What typing in the A and B fields means. AppKit also commits a field when focus merely leaves it,
+/// so text that still shows the current markers must not count as an edit.
+enum MarkerEdit: Equatable {
+    case invalid
+    case unchanged
+    /// A nil `b` still means the end of the clip.
+    case changed(a: Double, b: Double?)
+    static func read(a aText: String, b bText: String, a: Double, b: Double?, duration: Double) -> MarkerEdit {
+        guard let newA = parseStamp(aText), let newB = parseStamp(bText), newA >= 0, newB > newA+0.15, newB <= duration+0.02 else { return .invalid }
+        // The fields show milliseconds; anything closer than half of one is the same display.
+        // Each field is judged alone, so editing A never replaces an untouched B with its rounded text.
+        let sameA = abs(newA-a) <= 0.00051, sameB = abs(newB-(b ?? duration)) <= 0.00051
+        if sameA && sameB { return .unchanged }
+        return .changed(a: sameA ? a : newA,b: sameB ? b : min(newB,duration))
+    }
+    static func selfTest() {
+        func shown(_ value: Double) -> String { stamp(value,precise: true) }
+        func precondition(_ condition: Bool, _ message: String) { if !condition { fputs("FAIL: \(message)\n",stderr); exit(1) } }
+        // A whole clip whose length is not a round millisecond, as decoded audio rarely is.
+        let duration = 8.091416
+        precondition(read(a: shown(0),b: shown(duration),a: 0,b: nil,duration: duration) == .unchanged,"Tabbing through an untouched whole-clip range must change nothing")
+        precondition(read(a: shown(1.23456),b: shown(4.56789),a: 1.23456,b: 4.56789,duration: duration) == .unchanged,"Tabbing through an untouched phrase must change nothing")
+        precondition(read(a: "0:01.000",b: shown(duration),a: 0,b: nil,duration: duration) == .changed(a: 1,b: nil),"Typing a new A keeps B at the end of the clip")
+        precondition(read(a: shown(1.23456),b: "0:06.000",a: 1.23456,b: 4.56789,duration: duration) == .changed(a: 1.23456,b: 6),"Typing a new B keeps the exact A")
+        precondition(read(a: shown(0),b: "0:05.000",a: 0,b: nil,duration: duration) == .changed(a: 0,b: 5),"Typing a new B sets the phrase end")
+        precondition(read(a: "0:05.000",b: "0:05.100",a: 0,b: nil,duration: duration) == .invalid && read(a: "x",b: "0:02",a: 0,b: nil,duration: duration) == .invalid && read(a: "0:00",b: "0:09",a: 0,b: nil,duration: duration) == .invalid,"Too-short, unreadable and out-of-range entries are rejected")
+        print("PASS: unchanged A/B fields are not edits; typed markers, rounding and invalid entries")
+    }
+}
+
+/// Preferences. With GLOOP_SUPPORT_DIR set, they live in a separate domain named after that folder,
+/// so a test run never reads or writes the personal `local.gloop.player` preferences.
+let appDefaults: UserDefaults = {
+    guard let folder = ProcessInfo.processInfo.environment["GLOOP_SUPPORT_DIR"] else { return .standard }
+    let name = "local.gloop.player.test-" + String(URL(fileURLWithPath: folder).standardizedFileURL.path.utf8.reduce(UInt64(5381)) { ($0 << 5) &+ $0 &+ UInt64($1) },radix: 36)
+    return UserDefaults(suiteName: name) ?? .standard
+}()

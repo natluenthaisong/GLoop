@@ -112,7 +112,8 @@ extension PlayerApp {
             let cap = prefs.target > 0 && prefs.looping ? statsFirstLength + Double(max(0,prefs.target-statsStartingCount-1))*length : (prefs.looping ? Double.greatestFiniteMagnitude : statsFirstLength)
             media = min(smooth.consumed,cap)
         } else { media = player.time }
-        stats.sample(wall: now,media: media,running: running,speed: prefs.speed)
+        let credited = stats.sample(wall: now,media: media,running: running,speed: prefs.speed)
+        guided.record(seconds: credited)
         if now-statsUIAt >= 1 { statsUIAt = now; refreshStatsUI() }
         if now-statsSavedAt >= 10 { persistStats() }
     }
@@ -121,21 +122,39 @@ extension PlayerApp {
         statsFirstLength = max(0,min(duration,prefs.b ?? duration)-position); statsStartingCount = counter.completed
     }
     func persistStats(wait: Bool = false) {
+        persistGuided()
         statsSavedAt = now
         if stats.changed { statsStore.save(stats.data,wait: wait); stats.changed = false }
         else if wait { statsStore.save(stats.data,wait: true) }
     }
     func refreshStatsUI() {
+        guidedWindow?.refresh()
+        updateCleanProgressUI()
         let last = stats.latestLoop
-        cleanButton.isEnabled = last != nil && last?.clean == false
-        undoCleanButton.isEnabled = stats.canUndoClean
+        cleanButton.isEnabled = practiceCheck != nil ? practiceCheck?.pending != nil : last != nil && last?.clean == false && !stats.latestHasCheckRating
+        undoCleanButton.isEnabled = practiceCheck == nil && stats.canUndoClean
         cleanButton.title = last?.clean == true ? "Marked clean" : "Played cleanly"
         cleanButton.toolTip = last.map { "Mark your last completed loop at \(practiceSpeed($0.lowSpeed,$0.highSpeed)), \(stamp($0.a,precise: true))–\(stamp($0.b,precise: true))." } ?? "Complete a full A–B loop first. Seeks and partial loops do not count."
         statsWindow?.selectedPath = selected?.path; statsWindow?.storageNotice = statsStore.notice
         if statsWindow?.window?.isVisible == true { statsWindow?.refresh() }
     }
-    @objc func markPlayedCleanly() { if stats.markClean(true) { persistStats(); refreshStatsUI() } }
-    @objc func undoPlayedCleanly() { if stats.undoCleanMark() { persistStats(); refreshStatsUI() } }
+    @objc func markPlayedCleanly() {
+        if practiceCheck != nil { ratePracticeTake(clean: true); return }
+        if stats.markClean(true) {
+            if prefs.cleanProgression == true, prefs.looping, let loop = stats.latestLoop {
+                cleanProgress.credit(loop, settings: prefs, end: min(duration,prefs.b ?? duration))
+            }
+            persistStats(); refreshStatsUI()
+        }
+    }
+    @objc func undoPlayedCleanly() {
+        guard practiceCheck == nil else { return }
+        let id = stats.cleanUndoLoopID
+        if stats.undoCleanMark() {
+            if let id { cleanProgress.undo(id) }
+            persistStats(); refreshStatsUI()
+        }
+    }
     @objc func showPracticeStats() {
         if statsWindow == nil {
             statsWindow = PracticeStatsWindow(recorder: stats)

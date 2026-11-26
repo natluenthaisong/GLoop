@@ -38,6 +38,9 @@ final class PracticeStats {
     var sessionID: UUID?
     var latestLoopID: UUID?
     private var cleanUndo: (session: UUID, loop: UUID)?
+    var cleanUndoLoopID: UUID? { cleanUndo?.loop }
+    private var checkRatedLoop: UUID?
+    var latestHasCheckRating: Bool { latestLoopID != nil && latestLoopID == checkRatedLoop }
     var canUndoClean: Bool { cleanUndo != nil }
     var changed = false
     var a = 0.0, b = 0.0
@@ -55,6 +58,8 @@ final class PracticeStats {
         self.a = a; self.b = b; distance = 0; previous = nil
         eligible = abs(position-a) < 0.002; low = speed; high = speed
     }
+    /// Keep the cumulative playback clock and duration cap; only exclude this partial loop.
+    func invalidateCurrentLoop() { eligible = false }
     func resetClock() { previous = nil }
     func speedChanged(_ speed: Double, automatic: Bool) {
         if automatic || distance < 0.002 { low = speed; high = speed }
@@ -68,17 +73,17 @@ final class PracticeStats {
         data.sessions.append(value); sessionID = value.id; latestLoopID = nil
         return data.sessions.count-1
     }
-    func sample(wall: Double, media: Double, running: Bool, speed: Double, date: Date = Date()) {
-        guard wall.isFinite, media.isFinite, speed.isFinite, speed > 0 else { previous = nil; return }
+    @discardableResult func sample(wall: Double, media: Double, running: Bool, speed: Double, date: Date = Date()) -> Double {
+        guard wall.isFinite, media.isFinite, speed.isFinite, speed > 0 else { previous = nil; return 0 }
         defer { previous = (wall,media,running) }
-        guard let prev = previous, prev.running, running else { return }
+        guard let prev = previous, prev.running, running else { return 0 }
         let dt = wall-prev.wall, delta = media-prev.media
-        guard dt > 0 else { return }
+        guard dt > 0 else { return 0 }
         // Long scheduling gaps (including sleep) and clock jumps cannot establish practice.
-        guard dt <= 2, delta >= 0, delta <= dt*speed+0.2 else { eligible = false; distance = 0; return }
-        guard delta > 0 else { return }
+        guard dt <= 2, delta >= 0, delta <= dt*speed+0.2 else { eligible = false; distance = 0; return 0 }
+        guard delta > 0 else { return 0 }
         let seconds = min(delta/speed,dt+0.05)
-        guard let index = session(at: date) else { return }
+        guard let index = session(at: date) else { return 0 }
         let n = data.sessions[index].speeds.count
         if n > 0, let span = data.sessions[index].speeds.last,
            abs(span.speed-speed) < 0.0001, span.a == a, span.b == b, Calendar.current.isDate(span.date,inSameDayAs: date) {
@@ -88,6 +93,7 @@ final class PracticeStats {
         }
         data.sessions[index].ended = date; lastActivity = date
         distance += delta; changed = true
+        return seconds
     }
     func boundary(speed: Double, date: Date = Date()) {
         let length = b-a
@@ -100,7 +106,11 @@ final class PracticeStats {
     }
     var currentSession: PracticeSession? { data.sessions.last { $0.id == sessionID } }
     var latestLoop: PracticeLoop? { currentSession?.loops.last { $0.id == latestLoopID } }
+    func markCheckRating(_ clean: Bool) {
+        _ = markClean(clean); checkRatedLoop = latestLoopID; cleanUndo = nil
+    }
     @discardableResult func markClean(_ clean: Bool) -> Bool {
+        guard !latestHasCheckRating else { return false }
         guard let s = data.sessions.lastIndex(where: { $0.id == sessionID }),
               let l = data.sessions[s].loops.lastIndex(where: { $0.id == latestLoopID }),
               data.sessions[s].loops[l].clean != clean else { return false }

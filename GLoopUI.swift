@@ -46,10 +46,18 @@ extension PlayerApp {
         let headline = row([speedLabel,flexible()]); speedLabel.toolTip = "Playback speed; pitch stays unchanged. [ and ] change it by 5%, Shift+[ and Shift+] by 1%."
         let speedSlider = row([button("−",#selector(slower)),speed,button("+",#selector(faster))],spacing: 6)
         speed.setContentHuggingPriority(.init(1),for: .horizontal); speed.numberOfTickMarks = 0
-        autoIncrease.target = self; autoIncrease.action = #selector(autoIncreaseChanged); autoIncrease.font = .systemFont(ofSize: 13)
-        autoIncrease.toolTip = "Raise speed on every loop, up to 100%."
+        progressionMenu.addItems(withTitles: ["Manual", "Every loop", "After clean plays"])
+        progressionMenu.target = self; progressionMenu.action = #selector(progressionChanged)
+        progressionMenu.setAccessibilityLabel("Speed progression")
+        progressionMenu.toolTip = "After clean plays: mark five completed loops clean to earn +1%, up to 100%. Your own assessment; no microphone is used."
         speedStep.addItems(withTitles: ["+1% / loop","+5% / loop"]); speedStep.target = self; speedStep.action = #selector(speedStepChanged); speedStep.setAccessibilityLabel("Auto speed increment")
-        let tempoCard = section("Speed",nil,[headline,speedSlider,fillRow([button("50%",#selector(halfSpeed)),button("75%",#selector(threeQuarter)),button("100%",#selector(normalSpeed))]),row([autoIncrease,flexible(),speedStep])])
+        cleanProgressLabel.font = .systemFont(ofSize: 12); cleanProgressLabel.textColor = GLoopTheme.muted
+        cleanProgressLabel.maximumNumberOfLines = 3; cleanProgressLabel.lineBreakMode = .byWordWrapping
+        cleanProgressLabel.setAccessibilityLabel("Clean practice progress")
+        cleanProgressLabel.toolTip = "Press C or Played cleanly after a full loop. Undo retracts a mark and cancels a pending increase; it does not reverse a speed increase already applied. Reset count after a mistake."
+        cleanPracticeControls = col([cleanProgressLabel,fillRow([button("Reset count",#selector(resetCleanCount)),button("Too fast −5%",#selector(easePracticeSpeed))])],spacing: 8)
+        for view in cleanPracticeControls.arrangedSubviews { view.widthAnchor.constraint(equalTo: cleanPracticeControls.widthAnchor).isActive = true }
+        let tempoCard = section("Speed",nil,[headline,speedSlider,fillRow([button("50%",#selector(halfSpeed)),button("75%",#selector(threeQuarter)),button("100%",#selector(normalSpeed))]),row([muted("Progression"),flexible(),progressionMenu]),speedStep,cleanPracticeControls])
         for (control,action,name) in [(pitchDown,#selector(lowerPitch),"Lower pitch one semitone"),(pitchUp,#selector(raisePitch),"Raise pitch one semitone"),(pitchReset,#selector(resetPitch),"Reset to original pitch")] {
             control.target = self; control.action = action; control.bezelStyle = .rounded; control.setAccessibilityLabel(name)
         }
@@ -106,6 +114,8 @@ extension PlayerApp {
     }
     func setPitch(_ semitones: Int) {
         guard selected != nil, smooth.ready, !audioBusy else { return }
+        cleanProgress.reset(); updateCleanProgressUI()
+        stats.invalidateCurrentLoop()
         prefs.pitchSemitones = min(12,max(-12,semitones))
         smooth.pitchSemitones = prefs.pitchShift
         updatePitchControls(); save()
@@ -118,14 +128,16 @@ extension PlayerApp {
         alignmentToggle.setAccessibilityLabel(alignmentControls.isHidden ? "Show beat alignment" : "Hide beat alignment")
     }
     @objc func selectAppearance(_ item: NSMenuItem) {
-        if !uiTest { UserDefaults.standard.set(item.tag,forKey: "appearance") }
+        if !uiTest { appDefaults.set(item.tag,forKey: "appearance") }
         applyAppearance(choice: item.tag)
     }
     func applyAppearance(choice requested: Int? = nil) {
-        let choice = requested ?? (UserDefaults.standard.object(forKey: "appearance") as? Int ?? 1)
+        let choice = requested ?? (appDefaults.object(forKey: "appearance") as? Int ?? 1)
         window.appearance = choice == 0 ? nil : NSAppearance(named: choice == 1 ? .darkAqua : .aqua)
+        guidedWindow?.window?.appearance = window.appearance
         statsWindow?.window?.appearance = window.appearance
         aiTrimWindow?.window?.appearance = window.appearance
+        takesWindow?.window?.appearance = window.appearance
         window.backgroundColor = GLoopTheme.canvas
         for item in appearanceMenu.items { item.state = item.tag == choice ? .on : .off }
         window.contentView?.needsDisplay = true

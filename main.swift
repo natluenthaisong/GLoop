@@ -30,6 +30,13 @@ final class Generation {
     private var current = UUID()
     func next() -> UUID { lock.lock(); defer { lock.unlock() }; current = UUID(); return current }
     func matches(_ token: UUID) -> Bool { lock.lock(); defer { lock.unlock() }; return current == token }
+    /// `--ui-test-decode-timeouts <n>` makes the first n decodes time out, to exercise the wait-and-retry path in the real window.
+    private var testTimeouts: Int = {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard arguments.contains("--ui-test"), let i = arguments.firstIndex(of: "--ui-test-decode-timeouts"), i+1 < arguments.count else { return 0 }
+        return Int(arguments[i+1]) ?? 0
+    }()
+    func consumeTestTimeout() -> Bool { lock.lock(); defer { lock.unlock() }; if testTimeouts > 0 { testTimeouts -= 1; return true }; return false }
 }
 final class ClipCellView: NSTableCellView {
     let name = NSTextField(labelWithString: "")
@@ -54,6 +61,11 @@ final class ClipCellView: NSTableCellView {
 }
 final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, NSWindowDelegate {
     var window: NSWindow!
+    var workspaceViews: [NSView] = []
+    var startView: PracticeStartView?
+    var libraryBrowser: LibraryBrowserView?
+    var libraryFavorites = Set(appDefaults.stringArray(forKey: "libraryFavorites") ?? [])
+    var libraryRecent = appDefaults.stringArray(forKey: "libraryRecent") ?? []
     let appearanceMenu = NSMenu(title: "Appearance")
     var alignmentControls: NSStackView!
     let alignmentToggle = NSButton()
@@ -63,6 +75,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     var clips: [Clip] = []
     var visible: [Clip] = []
     var selected: Clip?
+    var joinExporter: SectionJoinExporter?
     var saved = SavedState()
     var prefs = ClipSettings()
     var counter = LoopCounter()
@@ -85,7 +98,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     let play = NSButton(title: "Play", target: nil, action: nil)
     let speed = NSSlider(value: 75, minValue: 25, maxValue: 125, target: nil, action: nil)
     let speedLabel = NSTextField(labelWithString: "75%")
-    let autoIncrease = NSButton(checkboxWithTitle: "Auto speed", target: nil, action: nil)
+    let progressionMenu = NSPopUpButton()
+    let cleanProgressLabel = NSTextField(labelWithString: "")
+    var cleanPracticeControls: NSStackView!
+    var cleanProgress = CleanProgression()
     let speedStep = NSPopUpButton()
     let pitchDown = NSButton(title: "−",target: nil,action: nil)
     let pitchUp = NSButton(title: "+",target: nil,action: nil)
@@ -146,12 +162,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     var switchStarted = 0.0
     func mark(_ name: String) { guard measuring else { return }; marks.append((name,(now-launchStart)*1000)) }
     var now: Double { ProcessInfo.processInfo.systemUptime }
+    let smokeCleanReset = ProcessInfo.processInfo.arguments.contains("--smoke-clean-reset")
+    let smokeClean = ProcessInfo.processInfo.arguments.contains("--smoke-clean")
+    var smokeCleanDeferred = true
     let smokeRampOne = ProcessInfo.processInfo.arguments.contains("--smoke-ramp1")
     let smokeRamp = ProcessInfo.processInfo.arguments.contains("--smoke-ramp")
     var smokeRates: [Float] = []
     var smokePitches: [Int] = []
     let smokePitch = ProcessInfo.processInfo.arguments.contains("--smoke-pitch") ? -1 : 0
-    var smoke = ProcessInfo.processInfo.arguments.contains("--smoke-test") || ProcessInfo.processInfo.arguments.contains("--smoke-ramp") || ProcessInfo.processInfo.arguments.contains("--smoke-ramp1")
+    var smoke = ProcessInfo.processInfo.arguments.contains("--smoke-clean-reset") || ProcessInfo.processInfo.arguments.contains("--smoke-clean") || ProcessInfo.processInfo.arguments.contains("--smoke-test") || ProcessInfo.processInfo.arguments.contains("--smoke-ramp") || ProcessInfo.processInfo.arguments.contains("--smoke-ramp1")
     var smokeStarted = false
     var smokeRate: Float = 0
     var smokeVout: UInt32 = 0
@@ -167,6 +186,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     let stats = PracticeStats()
     var statsStore: PracticeStatsStore!
     var statsWindow: PracticeStatsWindow?
+    let guided = GuidedPractice()
+    var guidedStore: GuidedPracticeStore!
+    var guidedWindow: GuidedPracticeWindow?
+    var takesWindow: TakesWindow?
+    var practiceCheck: PracticeCheck?
+    var practiceCheckNotice: String?
     var aiTrimWindow: AITrimWindow?
     var statsUIAt = 0.0, statsSavedAt = 0.0, statsFirstLength = 0.0
     var statsStartingCount = 0
@@ -216,15 +241,16 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         clips.removeAll { saved.hiddenPaths?.contains($0.path) == true }
         checkMissingFiles()
         if smoke && clips.isEmpty { fputs("Provide --smoke-file /absolute/path/to/video with at least two seconds of audio.\n",stderr); exit(1) }
-        setupStats(); setupEngine(); buildUI(); setupMenus(); mark("uiBuilt")
+        setupStats(); setupGuidedPractice(); setupEngine(); buildUI(); setupMenus(); mark("uiBuilt")
         keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in self?.key(event) ?? event }
         timer = Timer.scheduledTimer(timeInterval: 0.015, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
         RunLoop.main.add(timer!, forMode: .common)
         let remembered = smoke ? clips.first : clips.first(where: { $0.path == saved.lastPath })
         window.makeKeyAndOrderFront(nil); window.contentView?.layoutSubtreeIfNeeded(); mark("windowLaidOut")
         filter(); mark("libraryFiltered")
-        if let clip = remembered ?? clips.first { load(clip) }
+        if !shouldShowStartAtLaunch, let clip = remembered ?? clips.first { load(clip) }
         window.makeKeyAndOrderFront(nil); window.makeFirstResponder(video); NSApp.activate(ignoringOtherApps: true); mark("windowOrdered")
+        if shouldShowStartAtLaunch { showStart() }
         DispatchQueue.main.async { [weak self] in self?.mark("firstRunLoopTurn") }
         if uiTest, let i = ProcessInfo.processInfo.arguments.firstIndex(of: "--ui-test-snapshots"), i+1 < ProcessInfo.processInfo.arguments.count {
             // Hands-on checks: a request file named <name> in this folder produces <name>.png of the key window.
@@ -283,13 +309,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         window.titlebarAppearsTransparent = true
         let root = StudioSurface(GLoopTheme.canvas); window.contentView = root
         let sidebar = StudioSurface(GLoopTheme.sidebar), main = NSView(), inspector = StudioSurface(GLoopTheme.sidebar)
+        workspaceViews = [sidebar,main,inspector]
         for v in [sidebar,main,inspector] { v.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(v) }
         NSLayoutConstraint.activate([sidebar.leadingAnchor.constraint(equalTo: root.leadingAnchor),sidebar.topAnchor.constraint(equalTo: root.topAnchor),sidebar.bottomAnchor.constraint(equalTo: root.bottomAnchor),sidebar.widthAnchor.constraint(equalToConstant: 236),main.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),main.topAnchor.constraint(equalTo: root.topAnchor),main.bottomAnchor.constraint(equalTo: root.bottomAnchor),main.trailingAnchor.constraint(equalTo: inspector.leadingAnchor),inspector.trailingAnchor.constraint(equalTo: root.trailingAnchor),inspector.topAnchor.constraint(equalTo: root.topAnchor),inspector.bottomAnchor.constraint(equalTo: root.bottomAnchor),inspector.widthAnchor.constraint(equalToConstant: 320)])
         libraryCount.font = .systemFont(ofSize: 12); libraryCount.textColor = GLoopTheme.muted
         rebuildSongs()
         song.target = self; song.action = #selector(filterChanged); song.setAccessibilityLabel("Filter by song")
         search.placeholderString = "Find a section"; search.delegate = self; search.setAccessibilityLabel("Search practice sections")
-        let header = col([row([label("Library",14,.semibold),flexible(),libraryCount]),song,search],spacing: 12)
+        let header = col([row([button("Start",#selector(showStart),symbol: "house"),flexible(),libraryCount]),button("Browse library…",#selector(showLibrary),symbol: "books.vertical"),song,search,button("Join sections…",#selector(joinSections))],spacing: 12)
         header.translatesAutoresizingMaskIntoConstraints = false; sidebar.addSubview(header)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("clip")); column.width = 208; table.addTableColumn(column)
         table.headerView = nil; table.rowHeight = 64; table.intercellSpacing = NSSize(width: 0,height: 2); table.style = .plain; table.backgroundColor = .clear; table.delegate = self; table.dataSource = self; table.allowsEmptySelection = true
@@ -326,12 +353,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         status.font = .systemFont(ofSize: 12); status.textColor = GLoopTheme.muted; status.maximumNumberOfLines = 2; status.lineBreakMode = .byTruncatingTail
         cleanButton.target = self; cleanButton.action = #selector(markPlayedCleanly); cleanButton.bezelStyle = .rounded
         undoCleanButton.target = self; undoCleanButton.action = #selector(undoPlayedCleanly); undoCleanButton.bezelStyle = .rounded; undoCleanButton.toolTip = "Undo your most recent clean mark"
-        let practiceRow = row([cleanButton,undoCleanButton,flexible(),button("Ask AI…",#selector(showAITrim)),button("Practice stats…",#selector(showPracticeStats))])
+        let practiceRow = row([cleanButton,undoCleanButton,flexible(),button("Session…",#selector(showGuidedPractice)),button("Ask AI…",#selector(showAITrim)),button("Practice stats…",#selector(showPracticeStats))])
         let transport = col([controls,practiceRow,footer,status],spacing: 12); transport.translatesAutoresizingMaskIntoConstraints = false; main.addSubview(transport)
         for v in [controls,practiceRow,footer,status] { v.widthAnchor.constraint(equalTo: transport.widthAnchor).isActive = true }
         NSLayoutConstraint.activate([viewing.leadingAnchor.constraint(equalTo: main.leadingAnchor,constant: 24),viewing.trailingAnchor.constraint(equalTo: main.trailingAnchor,constant: -24),viewing.topAnchor.constraint(equalTo: main.topAnchor,constant: 24),viewing.bottomAnchor.constraint(lessThanOrEqualTo: transport.topAnchor,constant: -16),transport.leadingAnchor.constraint(equalTo: main.leadingAnchor,constant: 24),transport.trailingAnchor.constraint(equalTo: main.trailingAnchor,constant: -24),transport.bottomAnchor.constraint(equalTo: main.bottomAnchor,constant: -24)])
         let practice = makeInspector(); practiceInspector = practice; practice.translatesAutoresizingMaskIntoConstraints = false; inspector.addSubview(practice)
         NSLayoutConstraint.activate([practice.leadingAnchor.constraint(equalTo: inspector.leadingAnchor),practice.trailingAnchor.constraint(equalTo: inspector.trailingAnchor),practice.topAnchor.constraint(equalTo: inspector.topAnchor),practice.bottomAnchor.constraint(equalTo: inspector.bottomAnchor)])
+        installStartView(in: root)
         applyAppearance(); updateControls(); refreshStatsUI(); window.center()
         if uiTest && ProcessInfo.processInfo.arguments.contains("--ui-test-small") { window.setContentSize(NSSize(width: 1180,height: 692)) }
     }
@@ -346,6 +374,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         file.addItem(withTitle: "Open Video…",action: #selector(openFile),keyEquivalent: "o").target = self
         file.addItem(withTitle: "Open Practice File…",action: #selector(openPracticeFile),keyEquivalent: "").target = self
         file.addItem(withTitle: "Open YouTube Link…",action: #selector(openYouTubeLink),keyEquivalent: "l").target = self
+        file.addItem(withTitle: "Join Sections…",action: #selector(joinSections),keyEquivalent: "").target = self
         file.addItem(withTitle: "Convert Video to MP4…",action: #selector(convertFile),keyEquivalent: "").target = self
         file.addItem(withTitle: "Close Window",action: #selector(NSWindow.performClose(_:)),keyEquivalent: "w")
         file.addItem(.separator())
@@ -356,7 +385,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         edit.addItem(.separator())
         edit.addItem(withTitle: "Find Section",action: #selector(focusSearch),keyEquivalent: "f").target = self
         let view = NSMenu(); let vi = NSMenuItem(title: "View",action: nil,keyEquivalent: ""); vi.submenu = view; menu.addItem(vi)
+        view.addItem(withTitle: "Start",action: #selector(showStart),keyEquivalent: "1").target = self
+        view.addItem(withTitle: "Library",action: #selector(showLibrary),keyEquivalent: "2").target = self
         view.addItem(withTitle: "AI Trim…",action: #selector(showAITrim),keyEquivalent: "").target = self
+        view.addItem(withTitle: "Practice Session…",action: #selector(showGuidedPractice),keyEquivalent: "k").target = self
+        view.addItem(withTitle: "Record & Compare…",action: #selector(showTakes),keyEquivalent: "r").target = self
         view.addItem(withTitle: "Practice Stats",action: #selector(showPracticeStats),keyEquivalent: "j").target = self
         let full = view.addItem(withTitle: "Full Screen",action: #selector(fullscreen),keyEquivalent: "f"); full.target = self; full.keyEquivalentModifierMask = [.command,.control]
         view.addItem(.separator())
@@ -396,7 +429,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         let c = visible[table.selectedRow]; if selected?.path != c.path { load(c) }
     }
     @objc func filterChanged() { filter() }
-    @objc func focusSearch() { window.makeFirstResponder(search) }
+    @objc func focusSearch() {
+        if isShowingLibrary { window.makeFirstResponder(libraryBrowser?.search); return }
+        if isShowingStart { showLibrary(); return }
+        window.makeFirstResponder(search)
+    }
     func controlTextDidChange(_ obj: Notification) { if obj.object as? NSSearchField === search { filter() } }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
@@ -447,8 +484,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         status.stringValue = "Loop: " + stamp(prefs.a,precise: true) + "–" + stamp(prefs.b ?? duration,precise: true)
     }
     func filter() {
-        let q = search.stringValue.lowercased(); let name = song.titleOfSelectedItem ?? "All songs"
-        visible = clips.filter { (name == "All songs" || $0.song == name) && (q.isEmpty || ($0.title+" "+$0.song).lowercased().contains(q)) }
+        let q = search.stringValue; let name = song.titleOfSelectedItem ?? "All songs"
+        visible = clips.filter { (name == "All songs" || $0.song == name) && LibraryIndex.matches($0,query: q) }
         libraryCount.stringValue = "\(visible.count) \(visible.count == 1 ? "clip" : "clips")"
         emptyLibrary.stringValue = clips.isEmpty ? "Open a video to begin.\nMP4 and MOV work without extra software." : "No matching sections.\nTry another search or song."
         emptyLibrary.isHidden = !visible.isEmpty
@@ -456,6 +493,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         if let i = visible.firstIndex(where: { $0.path == prior }) { table.selectRowIndexes(IndexSet(integer: i),byExtendingSelection: false) }
     }
     func load(_ clip: Clip) {
+        // Every way of opening a clip passes through here, so an active take is protected in one place.
+        if takesWindow?.hasWork == true {
+            status.stringValue = "Finish or stop the take in Record & Compare before opening another clip."
+            if let i = visible.firstIndex(where: { $0.path == selected?.path }) { table.selectRowIndexes(IndexSet(integer: i),byExtendingSelection: false) } else { table.deselectAll(nil) }
+            return
+        }
+        if isShowingLibrary { leaveLibrary() }
+        if isShowingStart { leaveStart() }
         importRequest = UUID(); playWhenReady = false; readyNotice = nil
         guard FileManager.default.fileExists(atPath: clip.path) else {
             if missingPaths.insert(clip.path).inserted { table.reloadData(); if let i = visible.firstIndex(of: clip) { table.selectRowIndexes(IndexSet(integer: i),byExtendingSelection: false) } }
@@ -463,11 +508,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         }
         if missingPaths.remove(clip.path) != nil { table.reloadData() }
         if !["mp4", "mov", "m4v"].contains(URL(fileURLWithPath: clip.path).pathExtension.lowercased()) { offerConversion(URL(fileURLWithPath: clip.path)); return }
-        sampleStats(); persistStats(); stats.select(clip)
+        cancelPracticeCheck(message: "Check cancelled because the clip changed.")
+        sampleStats(); persistStats(); stats.select(clip); cleanProgress.reset()
         waveform.clear("Loading waveform…"); waveWasPlaying = false
         save(); smooth.clear(); audioRequest = UUID(); audioBusy = true; metronome.reset(); metroSeekTarget = nil; player.stop()
         bpmRequest = UUID(); bpmBusy = false
         selected = clip; prefs = (saved.settings[clip.path] ?? ClipSettings()).normalized(duration: clip.duration); counter.reset(); duration = clip.duration; prepareStats(at: prefs.a); refreshStatsUI()
+        rememberLibraryClip(clip.path)
         aiTrimWindow?.clipDidChange()
         player.open(URL(fileURLWithPath: clip.path))
         titleLabel.stringValue = clip.title; subtitle.stringValue = clip.song
@@ -478,14 +525,21 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         audioRequest = request
         audioQueue.async { [weak self] in
             // Rapid clip switching queues several decodes; skip the ones nobody is waiting for.
-            guard let generation = self?.decodeGeneration, generation.matches(request) else { return }
-            let result = Result {
+            guard let generation = self?.decodeGeneration else { return }
+            let loaded = ClipAudioLoad.run(isCurrent: { generation.matches(request) },waiting: { attempt in
+                DispatchQueue.main.async {
+                    guard let self, self.audioRequest == request else { return }
+                    self.status.stringValue = "macOS has not let GLoop read this video yet. If it asks for access to the video's folder, choose Allow. Trying again (\(attempt) of \(ClipAudioLoad.attempts))…"
+                }
+            }) { () -> (GaplessAudio.PreparedPhrase,WaveformEnvelope) in
+                if generation.consumeTestTimeout() { throw ClipAudioLoad.TimedOut() }
                 let pcm = try GaplessAudio.decode(clip.path)
                 let duration = Double(pcm.frameLength) / pcm.format.sampleRate
                 let valid = settings.normalized(duration: duration)
                 // Allocate/copy the initial phrase on the decoder queue, not the UI thread.
                 return (GaplessAudio.prepare(pcm,a: valid.a,b: valid.b ?? duration),WaveformEnvelope(pcm))
             }
+            guard let result = loaded else { return }
             DispatchQueue.main.async {
                 guard let self, self.audioRequest == request else { return }
                 self.audioBusy = false
@@ -525,7 +579,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         speed.doubleValue = prefs.speed*100; speedLabel.stringValue = String(format: "%.0f%%",prefs.speed*100)
         aField.stringValue = stamp(prefs.a,precise: true); bField.stringValue = stamp(prefs.b ?? duration,precise: true)
         loopCheck.state = prefs.looping ? .on : .off
-        autoIncrease.state = prefs.autoIncrease == true ? .on : .off
+        updateCleanProgressUI()
         speedStep.selectItem(at: prefs.increasePoints == 1 ? 0 : 1)
         metroCheck.state = prefs.metronomeEnabled == true ? .on : .off
         clickVolume.doubleValue = (prefs.clickVolume ?? 0.3)*100
@@ -552,22 +606,26 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     }
     @objc func tick() {
         guard selected != nil else { return }
+        validatePracticeCheck()
         defer { waveform.setPlayhead(position()) }
         sampleStats()
         let s = player.state
         let len = smooth.ready ? smooth.duration : player.duration
         if len > 0 && abs(duration-len) > 0.005 { duration = len; timeline.maxValue = len; setText(total,stamp(len)); if prefs.b == nil { setText(bField,stamp(len,precise: true)) }; if !smooth.ready && stats.b <= stats.a { prepareStats(at: prefs.a) } }
         if s == .failed { smooth.pause(); metronome.stop(); status.stringValue = "macOS cannot play this video. Use File → Convert Video to MP4, or open a supported MP4/MOV."; pendingPause = false; return }
-        if pendingPause && s == .playing && player.hasVideo > 0 {
+        // The video is loaded once its item is ready. Waiting for it to be *playing* would never end
+        // if something paused it first: opening the recorder, the library or Start all do.
+        if pendingPause && player.isReady && (s != .playing || player.hasVideo > 0 || now-loadingAt > 3) {
             player.setRate(Float(prefs.speed)); player.pause(true)
             if pendingStart > 0 { player.seek(pendingStart) }
-            pendingPause = false; player.setVolume(playbackVolume); status.stringValue = "Ready"
+            pendingPause = false; player.setVolume(playbackVolume)
+            if !audioBusy { status.stringValue = "Ready" }
         }
-        if smoke && !smokeStarted && !pendingPause && smooth.ready { smokeStarted = true; prefs.pitchSemitones = smokePitch; prefs.a = 0.4; prefs.b = 1.2; prefs.speed = (smokeRamp || smokeRampOne) ? 0.9 : 0.75; prefs.autoIncrease = smokeRamp || smokeRampOne; prefs.speedStep = smokeRampOne ? 1 : 5; prefs.bpm = 120; prefs.metronomeEnabled = smokeRampOne; prefs.beatAnchor = nil; prefs.looping = true; prefs.target = 5; counter.reset(); updateControls(); seek(0.4); player.setRate(Float(prefs.speed)); player.pause(false); smokeRate = player.rate; smokeRates = [smokeRate]; smokeVout = player.hasVideo; configureSmooth(at: 0.4,playing: true); smokePitches = [smooth.pitchSemitones] }
-        if pendingPause && now-loadingAt > 12 { status.stringValue = "Waiting for video. Allow Downloads access if macOS asks." }
+        if smoke && !smokeStarted && !pendingPause && smooth.ready { smokeStarted = true; prefs.pitchSemitones = smokePitch; prefs.a = 0.4; prefs.b = 1.2; prefs.speed = (smokeRamp || smokeRampOne) ? 0.9 : 0.75; prefs.autoIncrease = smokeRamp || smokeRampOne; prefs.speedStep = smokeRampOne ? 1 : 5; prefs.bpm = 120; prefs.metronomeEnabled = smokeRampOne; prefs.beatAnchor = nil; prefs.looping = true; prefs.target = smokeCleanReset ? 30 : smokeClean ? 7 : 5; prefs.cleanProgression = smokeClean || smokeCleanReset; cleanProgress.reset(); counter.reset(); updateControls(); seek(0.4); player.setRate(Float(prefs.speed)); player.pause(false); smokeRate = player.rate; smokeRates = [smokeRate]; smokeVout = player.hasVideo; configureSmooth(at: 0.4,playing: true); smokePitches = [smooth.pitchSemitones] }
+        if pendingPause && now-loadingAt > 12 { status.stringValue = "Still opening this video. If macOS asks for access to its folder, choose Allow." }
         if smooth.ready && !pendingPause {
             tickSmooth()
-            if smoke && now-loadingAt > 30 && !counter.finished { finishSmoke(failed: true) }
+            if smoke && now-loadingAt > (smokeCleanReset ? 60 : 30) && !counter.finished { finishSmoke(failed: true) }
             return
         }
         let t = position(); setText(elapsed,stamp(t)); setTimeline(t)
@@ -577,7 +635,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             let again = counter.boundary(looping: prefs.looping,target: prefs.target); updateProgress()
             if again {
                 if s == .ended { player.stop(); player.play(); player.setRate(Float(prefs.speed)) }
-                if prefs.autoIncrease == true { setSpeed(prefs.nextLoopSpeed,automatic: true) }
+                advancePracticeSpeed()
                 if smoke { smokeRates.append(player.rate) }
                 seek(prefs.a); status.stringValue = "Repeating " + stamp(prefs.a) + "–" + stamp(end) + " · " + String(format:"%.0f%% speed",prefs.speed*100)
             } else {
@@ -585,6 +643,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                 if smoke { finishSmoke() }
             }
         }
+        practiceCheckBoundary()
         if !counter.finished { setPlayTitle(player.isPlaying ? "Pause" : "Play") }
         syncMetronome()
         if smoke && now-loadingAt > 20 && !counter.finished { finishSmoke(failed: true) }
@@ -619,16 +678,28 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             let again = counter.boundary(looping: prefs.looping,target: prefs.target)
             updateProgress(); metronome.reset()
             if again {
-                if prefs.autoIncrease == true { setSpeed(prefs.nextLoopSpeed,automatic: true) }
+                advancePracticeSpeed()
                 if smoke { smokeRates.append(Float(smooth.rate)); smokePitches.append(smooth.pitchSemitones) }
                 syncVideo(force: true)
                 status.stringValue = "Playing"
+                if smokeCleanReset {
+                    if counter.completed == 20 { resetCleanCount() }
+                    if counter.completed == 21 { progressionMenu.selectItem(at: 2); progressionChanged() }
+                    if counter.completed == 22 { setPitch(1) }
+                    if (24...28).contains(counter.completed) { markPlayedCleanly() }
+                }
+                if smokeClean && counter.completed <= 5 {
+                    let before = prefs.speed
+                    markPlayedCleanly()
+                    smokeCleanDeferred = smokeCleanDeferred && prefs.speed == before
+                }
             } else {
                 smooth.pause(); metronome.stop(); player.pause(true)
                 setPlayTitle("Replay"); status.stringValue = "Finished: \(counter.completed) plays"
                 if smoke { finishSmoke() }
             }
         }
+        practiceCheckBoundary()
         setText(elapsed,stamp(smooth.position)); setTimeline(smooth.position)
         if !counter.finished { setPlayTitle(smooth.isPlaying ? "Pause" : "Play") }
         syncVideo(); syncMetronome()
@@ -638,13 +709,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         let value = min(max(0,t),max(0,duration-0.025)); if smooth.ready { configureSmooth(at: value,playing: smooth.isPlaying) }; metronome.reset(); metroSeekTarget = value; player.seek(value); lastRaw = -1; rawAt = now; seekingUntil = now+0.22; timeline.doubleValue = value
     }
     @objc func togglePlay() {
+        if takesWindow?.hasWork == true { status.stringValue = "Finish or stop the take in Record & Compare before playing another clip."; return }
+        if practiceCheck?.pending != nil { status.stringValue = "Rate the finished take in Practice Session before playing again."; return }
         sampleStats(); defer { stats.resetClock(); sampleStats(); persistStats(); refreshStatsUI() }
         guard selected != nil else { openFile(); return }
         if audioBusy { playWhenReady.toggle(); status.stringValue = playWhenReady ? "Loading audio… Playback starts when it is ready." : "Loading audio…"; return }
         if smooth.ready {
             if smooth.isPlaying { smooth.pause(); player.pause(true); metronome.stop(); status.stringValue = "Paused" }
             else {
-                if counter.finished { counter.reset(); configureSmooth(at: prefs.a,playing: false) }
+                if counter.finished { advancePracticeSpeed(allowEveryLoop: false); counter.reset(); configureSmooth(at: prefs.a,playing: false) }
                 pendingPause = false
                 do { try smooth.play(); syncVideo(force: true); status.stringValue = "Playing" }
                 catch { status.stringValue = "Audio could not start: " + error.localizedDescription }
@@ -653,7 +726,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         }
         metronome.reset(); pendingPause = false; player.setVolume(playbackVolume)
         if counter.finished || [.ended,.stopped,.failed].contains(player.state) {
-            counter.reset(); player.stop(); player.play(); player.setRate(Float(prefs.speed)); seek(prefs.a)
+            advancePracticeSpeed(allowEveryLoop: false); counter.reset(); player.stop(); player.play(); player.setRate(Float(prefs.speed)); seek(prefs.a)
         } else if player.isPlaying { player.pause(true); status.stringValue = "Paused" }
         else { if position() < prefs.a || position() >= (prefs.b ?? duration)-0.025 { seek(prefs.a) }; player.pause(false) }
         rawAt = now; lastRaw = -1; updateProgress()
@@ -662,19 +735,18 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     @objc func setA() { let a = position(); guard a < (prefs.b ?? duration)-0.15 else { status.stringValue = "Set A at least 0.15 seconds before B."; return }; prefs.a = a; markersChanged() }
     @objc func setB() { let b = position(); guard b > prefs.a+0.15 else { status.stringValue = "Set B at least 0.15 seconds after A."; return }; prefs.b = b; prefs.looping = true; markersChanged() }
     @objc func markersEdited() {
-        guard let a = parseStamp(aField.stringValue),let b = parseStamp(bField.stringValue),a >= 0,b > a+0.15,b <= duration+0.02 else { status.stringValue = "Use m:ss.mmm. B must be after A and inside the video."; updateControls(); return }
-        prefs.a = a; prefs.b = min(b,duration); prefs.looping = true; markersChanged()
+        switch MarkerEdit.read(a: aField.stringValue,b: bField.stringValue,a: prefs.a,b: prefs.b,duration: duration) {
+        case .invalid: status.stringValue = "Use m:ss.mmm. B must be after A and inside the video."; updateControls()
+        case .unchanged: break
+        case .changed(let a,let b): prefs.a = a; prefs.b = b; prefs.looping = true; markersChanged()
+        }
     }
-    func markersChanged() { aiTrimWindow?.refresh(); metronome.reset(); counter.reset(); seek(prefs.a); updateControls(); save(); status.stringValue = "Loop saved: " + stamp(prefs.a,precise: true) + "–" + stamp(prefs.b ?? duration,precise: true) }
+    func markersChanged() { cleanProgress.reset(); aiTrimWindow?.refresh(); metronome.reset(); counter.reset(); seek(prefs.a); updateControls(); save(); status.stringValue = "Loop saved: " + stamp(prefs.a,precise: true) + "–" + stamp(prefs.b ?? duration,precise: true) }
     @objc func clearMarkers() { prefs.a = 0; prefs.b = nil; markersChanged() }
-    @objc func loopChanged() { prefs.looping = loopCheck.state == .on; counter.reset(); if smooth.ready { configureSmooth(at: position(),playing: smooth.isPlaying) } else { prepareStats(at: position()) }; updateProgress(); updateWaveform(); save() }
-    @objc func autoIncreaseChanged() {
-        prefs.autoIncrease = autoIncrease.state == .on; save()
-        status.stringValue = prefs.autoIncrease == true ? "Auto speed: +\(prefs.increasePoints)% per loop, up to 100%." : "Auto speed off"
-    }
+    @objc func loopChanged() { cleanProgress.reset(); prefs.looping = loopCheck.state == .on; counter.reset(); if smooth.ready { configureSmooth(at: position(),playing: smooth.isPlaying) } else { prepareStats(at: position()) }; updateProgress(); updateWaveform(); updateCleanProgressUI(); save() }
     @objc func speedStepChanged() { prefs.speedStep = speedStep.indexOfSelectedItem == 0 ? 1 : 5; save(); status.stringValue = "+\(prefs.increasePoints)% per loop, up to 100%." }
     @objc func repeatChanged() { prefs.target = [0,5,10,30,50][max(0,repeatMenu.indexOfSelectedItem)]; counter.reset(); if smooth.ready { configureSmooth(at: position(),playing: smooth.isPlaying) } else { prepareStats(at: position()) }; updateProgress(); save() }
-    func setSpeed(_ rate: Double, automatic: Bool = false) { sampleStats(); stats.speedChanged(min(1.25,max(0.25,rate)),automatic: automatic); metronome.reset(); prefs.speed = min(1.25,max(0.25,rate)); smooth.rate = prefs.speed; player.setRate(Float(prefs.speed)); speed.doubleValue = prefs.speed*100; speedLabel.stringValue = String(format:"%.0f%%",prefs.speed*100); rawAt = now; lastRaw = -1; updateBPMControls(); save() }
+    func setSpeed(_ rate: Double, automatic: Bool = false) { cleanProgress.reset(); sampleStats(); stats.speedChanged(min(1.25,max(0.25,rate)),automatic: automatic); metronome.reset(); prefs.speed = min(1.25,max(0.25,rate)); smooth.rate = prefs.speed; player.setRate(Float(prefs.speed)); speed.doubleValue = prefs.speed*100; speedLabel.stringValue = String(format:"%.0f%%",prefs.speed*100); rawAt = now; lastRaw = -1; updateBPMControls(); updateCleanProgressUI(); save() }
     func syncMetronome() {
         let active = prefs.metronomeEnabled == true && !pendingPause && !counter.finished && isPlaying
         if let target = metroSeekTarget, active, !smooth.ready {
@@ -959,6 +1031,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     }
     func key(_ e: NSEvent) -> NSEvent? {
         guard e.window === window else { return e }
+        if isShowingLibrary {
+            if e.keyCode == 53, !(window.firstResponder is NSTextView) { backFromLibrary(); return nil }
+            return e
+        }
+        if isShowingStart { return e }
         if e.modifierFlags.contains(.command) || e.modifierFlags.contains(.control) { return e }
         if window.firstResponder is NSTextView || waveform.isInteracting { return e }
         // With Full Keyboard Access, a focused button, slider or menu keeps Space and the arrows.
@@ -1014,13 +1091,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     }
     @objc func quickStart() {
         let alert = NSAlert(); alert.messageText = "Practice a phrase"
-        alert.informativeText = "1. Open an MP4 or MOV video, paste a YouTube link (⌘V or ⌘L), or press ⌘F to find a section.\n2. Drag across the waveform, or press A and B, to mark the phrase.\n3. Choose a speed and press Space.\n4. Turn on Auto speed to add 1% or 5% each loop.\n\nSpace: play/pause · Return: back to A · [ / ]: speed ±5% (Shift ±1%) · C: played cleanly · N / P: next/previous clip\n\nBPM detection and the metronome work offline. YouTube downloads and other-format conversion need optional tools. No account or activation is required."
+        alert.informativeText = "1. Choose a song and section in the library, or open a video (⌘O).\n2. Set Speed on the right to a comfortable pace.\n3. Press Play or Space. To repeat a phrase, drag across the waveform and turn on Repeat.\n4. When ready, choose After clean plays under Progression. Mark five completed loops with Played cleanly to earn +1% speed. These are your own ratings.\n\nStart screen: ⌘1 · Practice Session: ⌘K · Record & Compare: ⌘R · Practice Stats: ⌘J\n\nIn Record & Compare, select your input and press Record one phrase. Listen to Your guitar, Reference or Both; export a local MP4 for Facebook. GLoop never posts it for you.\n\nReturn: back to A · [ / ]: speed ±5% (Shift ±1%) · C: played cleanly"
         alert.beginSheetModal(for: window)
     }
     /// One anonymous request to GitHub at most once a day, shortly after launch, unless turned off.
     func scheduleAutomaticUpdateCheck() {
         guard !uiTest && !smoke && !measuring, Updater.automatic else { return }
-        let last = UserDefaults.standard.double(forKey: Updater.checkedKey)
+        let last = appDefaults.double(forKey: Updater.checkedKey)
         guard Date().timeIntervalSinceReferenceDate-last > 20*3600 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now()+15) { [weak self] in self?.updater.check(manual: false) }
     }
@@ -1074,7 +1151,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         case "appearance" where parts.count >= 2: applyAppearance(choice: ["system": 0,"dark": 1,"light": 2][parts[1]] ?? 1)
         case "state":
             // Loop markers, speed and playback position, for aligning recordings with audio.
-            let text = "a=\(prefs.a) b=\(prefs.b.map { String($0) } ?? "nil") speed=\(prefs.speed) playing=\(isPlaying) position=\(position()) now=\(now)\n"
+            var text = "a=\(prefs.a) b=\(prefs.b.map { String($0) } ?? "nil") speed=\(prefs.speed) playing=\(isPlaying) position=\(position()) now=\(now)\n"
+            text += "clip=\(selected?.title ?? "none") looping=\(prefs.looping) target=\(prefs.target) audioBusy=\(audioBusy) pendingPause=\(pendingPause) audioReady=\(smooth.ready) playWhenReady=\(playWhenReady) start=\(isShowingStart) library=\(isShowingLibrary)\nstatus=\(status.stringValue)\n"
+            if let takes = takesWindow { text += "takePhase=\(takes.phase) takes=\(takes.takes.count)\ntakeState=\(takes.state.stringValue)\ntakeAnalysis=\(takes.analysis.stringValue.replacingOccurrences(of: "\n",with: " | "))\n" }
+            text += "defaults=\(appDefaults === UserDefaults.standard ? "personal" : "isolated") support=\(support.path)\n"
             if let folder = uiSnapshotFolder { try? Data(text.utf8).write(to: folder.appendingPathComponent("state.txt")) }
         case "record" where parts.count >= 3:
             // Captures the key window at <fps> for <seconds> into frames/, with a timestamp per frame.
@@ -1119,22 +1199,53 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         NSApp.terminate(nil)
     }
     func finishSmoke(failed: Bool = false) {
-        let expected: [Float] = smokeRampOne ? [0.9,0.91,0.92,0.93,0.94] : smokeRamp ? [0.9,0.95,1,1,1] : [0.75,0.75,0.75,0.75,0.75]
+        smokeVout = max(smokeVout,player.hasVideo)
+        let expected: [Float] = smokeCleanReset ? Array(repeating: 0.75,count: 29) + [0.76] : smokeClean ? [0.75,0.75,0.75,0.75,0.75,0.75,0.76] : smokeRampOne ? [0.9,0.91,0.92,0.93,0.94] : smokeRamp ? [0.9,0.95,1,1,1] : [0.75,0.75,0.75,0.75,0.75]
         let ratesOK = smokeRates.count == expected.count && zip(smokeRates,expected).allSatisfy { abs($0 - $1) < 0.001 }
         let statsLoops = stats.data.sessions.flatMap(\.loops)
-        let statsOK = statsLoops.count == 5 && zip(statsLoops,expected).allSatisfy { abs($0.lowSpeed-Double($1)) < 0.001 && abs($0.highSpeed-Double($1)) < 0.001 }
-        let pitchOK = smokePitches.count == 5 && smokePitches.allSatisfy { $0 == smokePitch }
-        let report: [String:Any] = ["pitchOK":pitchOK,"pitchSemitones":smokePitches,"statsLoops":statsLoops.count,"statsSeconds":stats.data.sessions.reduce(0) { $0+$1.seconds },"statsOK":statsOK,"success": !failed && statsOK && ratesOK && pitchOK && (!smokeRampOne || (metronome.scheduledCount > 0 && !metronome.isPlaying && metronome.failure == nil && abs(metronome.lastInterval - 60/(120*0.94)) < 0.001)) && smooth.ready && smooth.completed == 5 && counter.completed == 5 && counter.finished && smokeVout > 0,"metronomeClicksScheduled":metronome.scheduledCount,"lastClickInterval":metronome.lastInterval,"metronomeStopped":!metronome.isPlaying,"rates":smokeRates,"completed": counter.completed,"finished": counter.finished,"rate":smokeRate,"smoothAudio": smooth.ready,"audioCompleted": smooth.completed,"videoOutputs": smokeVout,"duration":duration]
-        if let data = try? JSONSerialization.data(withJSONObject: report,options: .prettyPrinted) { try? data.write(to: support.appendingPathComponent(smokeRampOne ? "smoke-ramp1.json" : smokeRamp ? "smoke-ramp.json" : "smoke-test.json")) }
+        let statsOK = smokeCleanReset ? (statsLoops.count == 27 && statsLoops.filter(\.clean).count == 5 && abs((statsLoops.last?.lowSpeed ?? 0)-0.76) < 0.001) : statsLoops.count == expected.count && zip(statsLoops,expected).allSatisfy { abs($0.lowSpeed-Double($1)) < 0.001 && abs($0.highSpeed-Double($1)) < 0.001 }
+        let pitchOK = smokeCleanReset ? (smooth.pitchSemitones == 1) : smokePitches.count == expected.count && smokePitches.allSatisfy { $0 == smokePitch }
+        let report: [String:Any] = ["pitchOK":pitchOK,"pitchSemitones":smokePitches,"statsLoops":statsLoops.count,"statsSeconds":stats.data.sessions.reduce(0) { $0+$1.seconds },"statsOK":statsOK,"success": !failed && statsOK && ratesOK && pitchOK && smokeCleanDeferred && (!smokeClean || statsLoops.filter(\.clean).count == 5) && (!smokeRampOne || (metronome.scheduledCount > 0 && !metronome.isPlaying && metronome.failure == nil && abs(metronome.lastInterval - 60/(120*0.94)) < 0.001)) && smooth.ready && smooth.completed == expected.count && counter.completed == expected.count && counter.finished && smokeVout > 0,"metronomeClicksScheduled":metronome.scheduledCount,"lastClickInterval":metronome.lastInterval,"metronomeStopped":!metronome.isPlaying,"rates":smokeRates,"completed": counter.completed,"finished": counter.finished,"rate":smokeRate,"smoothAudio": smooth.ready,"audioCompleted": smooth.completed,"videoOutputs": smokeVout,"duration":duration]
+        if let data = try? JSONSerialization.data(withJSONObject: report,options: .prettyPrinted) { try? data.write(to: support.appendingPathComponent(smokeCleanReset ? "smoke-clean-reset.json" : smokeClean ? "smoke-clean.json" : smokeRampOne ? "smoke-ramp1.json" : smokeRamp ? "smoke-ramp.json" : "smoke-test.json")) }
         NSApp.terminate(nil)
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ notification: Notification) { aiTrimWindow?.shutdown(); sampleStats(); persistStats(wait: true); downloadJob?.cancel(); save(); pendingSave?.cancel(); persistState(); audioRequest = UUID(); smooth.shutdown(); metronome.shutdown(); timer?.invalidate(); if let keys { NSEvent.removeMonitor(keys) }; player.shutdown() }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if takesWindow?.hasWork == true { takesWindow?.showWindow(nil); takesWindow?.state.stringValue = "Use Stop and wait for saving to finish before quitting."; return .terminateCancel }
+        return .terminateNow
+    }
+    func applicationWillTerminate(_ notification: Notification) { joinExporter?.cancel(); aiTrimWindow?.shutdown(); sampleStats(); guided.running = false; persistGuided(); persistStats(wait: true); downloadJob?.cancel(); save(); pendingSave?.cancel(); persistState(); audioRequest = UUID(); smooth.shutdown(); metronome.shutdown(); timer?.invalidate(); if let keys { NSEvent.removeMonitor(keys) }; player.shutdown() }
 }
 extension NSBox { static func separator() -> NSBox { let box = NSBox(); box.boxType = .separator; return box } }
 
+if ProcessInfo.processInfo.arguments.contains("--takes-test") {
+    Task { do { try await takeTests(); exit(0) } catch { fputs("Take tests failed: \(error)\n",stderr); exit(1) } }; dispatchMain()
+}
+if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "--analyze-take"), index + 1 < ProcessInfo.processInfo.arguments.count {
+    do { try TakeComparison.printReport(folder: URL(fileURLWithPath: ProcessInfo.processInfo.arguments[index + 1],isDirectory: true)); exit(0) }
+    catch { fputs("Could not analyze this take: \(error.localizedDescription)\n",stderr); exit(1) }
+}
+if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "--decode-timing") {
+    // Diagnostic: decode each given file the way a clip load does and print how long it took.
+    for path in ProcessInfo.processInfo.arguments[(index+1)...] {
+        let started = Date()
+        let outcome: String
+        do { let pcm = try GaplessAudio.decode(path); outcome = String(format: "ok %.1f s audio",Double(pcm.frameLength)/pcm.format.sampleRate) }
+        catch { outcome = "FAILED \(error.localizedDescription)" }
+        print(String(format: "%7.3f s  %@",Date().timeIntervalSince(started),outcome))
+    }
+    exit(0)
+}
+if ProcessInfo.processInfo.arguments.contains("--load-test") { ClipAudioLoad.selfTest(); exit(0) }
+if ProcessInfo.processInfo.arguments.contains("--take-analysis-sweep") { takeAnalysisNoiseSweep(); exit(0) }
+if ProcessInfo.processInfo.arguments.contains("--take-analysis-test") {
+    let check = takeAnalysisCoreChecks()
+    for failure in check.failures { print("FAIL: \(failure)") }
+    print("Take analysis checks: \(check.passed) passed, \(check.failures.count) failed"); exit(check.failures.isEmpty ? 0 : 1)
+}
 if ProcessInfo.processInfo.arguments.contains("--acp-test-agent") { runACPFixture(); exit(0) }
 if ProcessInfo.processInfo.arguments.contains("--acp-test") { try runACPTests(); exit(0) }
+if ProcessInfo.processInfo.arguments.contains("--guided-test") { try guidedPracticeTests(); exit(0) }
 if ProcessInfo.processInfo.arguments.contains("--stats-test") { try practiceStatsTests(); exit(0) }
 if ProcessInfo.processInfo.arguments.contains("--update-test") { try Updater.selfTest(); exit(0) }
 if ProcessInfo.processInfo.arguments.contains("--waveform-test") { try waveformTests(); exit(0) }
@@ -1142,6 +1253,7 @@ if ProcessInfo.processInfo.arguments.contains("--pitch-test") { try GaplessAudio
 if ProcessInfo.processInfo.arguments.contains("--gapless-test") { try GaplessAudio.selfTest(); exit(0) }
 if ProcessInfo.processInfo.arguments.contains("--handoff-test") { try PracticeHandoff.selfTest(); exit(0) }
 if ProcessInfo.processInfo.arguments.contains("--state-test") { try StateStore.selfTest(); exit(0) }
+if ProcessInfo.processInfo.arguments.contains("--library-test") { libraryIndexTests(); exit(0) }
 if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "--media-test"), index + 1 < ProcessInfo.processInfo.arguments.count {
     try ReleaseTests.media(URL(fileURLWithPath: ProcessInfo.processInfo.arguments[index + 1])); exit(0)
 }
@@ -1164,7 +1276,15 @@ if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "--detect-bpm"),
     do { let r = try BPMDetector.detect(path: ProcessInfo.processInfo.arguments[index+1]); print("BPM: \(r.bpm), strength: \(r.strength), seconds: \(r.seconds)"); exit(0) }
     catch { print(error.localizedDescription); exit(1) }
 }
-if ProcessInfo.processInfo.arguments.contains("--self-test") { runCoreTests(); exit(0) }
+if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "--join-test"), index + 3 < ProcessInfo.processInfo.arguments.count {
+    let args = Array(ProcessInfo.processInfo.arguments[(index + 1)...])
+    Task { @MainActor in
+        do { try await SectionJoinTests.run(Array(args.dropFirst()), output: URL(fileURLWithPath: args[0])); exit(0) }
+        catch { fputs("Join tests failed: \(error)\n", stderr); exit(1) }
+    }
+    RunLoop.main.run()
+}
+if ProcessInfo.processInfo.arguments.contains("--self-test") { runCoreTests(); MarkerEdit.selfTest(); try cleanProgressionTests(); exit(0) }
 let application = NSApplication.shared
 application.setActivationPolicy(.regular)
 let delegate = PlayerApp()

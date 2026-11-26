@@ -8,8 +8,8 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-SOURCES = ['NativeVideo.swift', 'ReleaseTests.swift', 'PracticeCore.swift', 'PracticeHandoff.swift', 'VideoDownload.swift', 'BPMDetector.swift', 'Metronome.swift',
-           'PracticeStats.swift', 'PracticeStatsUI.swift', 'PracticeStatsTests.swift', 'PitchTests.swift', 'WaveformModel.swift', 'Waveform.swift', 'WaveformTests.swift', 'ACPClient.swift', 'AITrim.swift', 'AITrimUI.swift', 'ACPTests.swift', 'GaplessAudio.swift', 'GLoopUI.swift', 'Updater.swift', 'main.swift']
+SOURCES = ['LibraryIndex.swift', 'LibraryUI.swift', 'StartUI.swift', 'TakeTests.swift', 'TakeAnalysisTests.swift', 'TakeAudio.swift', 'TakeSession.swift', 'TakeAnalysis.swift', 'TakeExport.swift', 'TakeUI.swift', 'GuidedPractice.swift', 'GuidedPracticeUI.swift', 'GuidedPracticeTests.swift', 'NativeVideo.swift', 'ReleaseTests.swift', 'PracticeCore.swift', 'SectionJoin.swift', 'SectionJoinUI.swift', 'SectionJoinTests.swift', 'PracticeHandoff.swift', 'VideoDownload.swift', 'BPMDetector.swift', 'Metronome.swift',
+           'CleanProgression.swift', 'CleanProgressionUI.swift', 'CleanProgressionTests.swift', 'PracticeStats.swift', 'PracticeStatsUI.swift', 'PracticeStatsTests.swift', 'PitchTests.swift', 'WaveformModel.swift', 'Waveform.swift', 'WaveformTests.swift', 'ACPClient.swift', 'AITrim.swift', 'AITrimUI.swift', 'ACPTests.swift', 'GaplessAudio.swift', 'GLoopUI.swift', 'Updater.swift', 'main.swift']
 
 
 def main():
@@ -41,7 +41,7 @@ def main():
     subprocess.run(['iconutil', '-c', 'icns', str(iconset), '-o', str(resources / 'GLoop.icns')], check=True)
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(dict(
         CFBundleIdentifier='local.gloop.player', CFBundleName='GLoop', CFBundleDisplayName='GLoop',
-        CFBundleExecutable='GLoop', CFBundlePackageType='APPL', CFBundleShortVersionString='3.5.1', CFBundleVersion='30501',
+        CFBundleExecutable='GLoop', CFBundlePackageType='APPL', CFBundleShortVersionString='3.11.0', CFBundleVersion='31100',
         CFBundleIconFile='GLoop.icns', LSMinimumSystemVersion='13.0', NSHighResolutionCapable=True,
         NSHumanReadableCopyright='Copyright © 2026 GLoop contributors. MIT licensed.',
         CFBundleDocumentTypes=[dict(CFBundleTypeName='GLoop Practice', CFBundleTypeRole='Viewer',
@@ -51,8 +51,8 @@ def main():
         UTExportedTypeDeclarations=[dict(UTTypeIdentifier='local.gloop.practice', UTTypeDescription='GLoop Practice',
                                         UTTypeConformsTo=['public.json'],
                                         UTTypeTagSpecification={'public.filename-extension': ['gloop']})],
-        NSPrincipalClass='NSApplication')))
-    signing = ['codesign', '--force', '--options', 'runtime', '--sign', args.sign_identity]
+        NSMicrophoneUsageDescription='Record your guitar from the input you choose for local practice, comparison and export.', NSPrincipalClass='NSApplication')))
+    signing = ['codesign', '--entitlements', str(ROOT / 'GLoop.entitlements'), '--force', '--options', 'runtime', '--sign', args.sign_identity]
     if args.sign_identity != '-': signing.append('--timestamp')
     subprocess.run(signing + [str(app)], check=True)
     print(app)

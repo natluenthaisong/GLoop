@@ -30,7 +30,7 @@ final class AITrimWindow: NSWindowController, NSWindowDelegate {
         executable.placeholderString = "Path to an installed ACP agent"; executable.setAccessibilityLabel("ACP agent executable")
         arguments.placeholderString = "[\"--acp\"]"; arguments.setAccessibilityLabel("ACP arguments as a JSON array")
         arguments.toolTip = "A JSON list of arguments, for example [\"--acp\"]. GLoop launches the executable directly, without a shell. Do not enter API keys here."
-        if !app.uiTest { executable.stringValue = UserDefaults.standard.string(forKey:"acpExecutable") ?? ""; arguments.stringValue = UserDefaults.standard.string(forKey:"acpArguments") ?? "[]" }
+        if !app.uiTest { executable.stringValue = appDefaults.string(forKey:"acpExecutable") ?? ""; arguments.stringValue = appDefaults.string(forKey:"acpArguments") ?? "[]" }
         if app.uiTest && ProcessInfo.processInfo.arguments.contains("--acp-ui-test") { executable.stringValue = Bundle.main.executablePath ?? ""; arguments.stringValue = "[\"--acp-test-agent\"]" }
         chooseButton = button("Choose…",#selector(chooseAgent)); connectButton = button("Connect",#selector(connectAgent))
         askButton = button("Ask",#selector(ask)); stopButton = button("Stop",#selector(stop))
@@ -100,7 +100,7 @@ final class AITrimWindow: NSWindowController, NSWindowDelegate {
             switch result {
             case .success:
                 self.connection.stringValue = "Connected to \(self.client.agentName). \(self.client.supportsAudio ? "Audio sharing is available." : "Text and waveform summary only; this agent does not accept audio.")"
-                if self.app?.uiTest != true { UserDefaults.standard.set(self.executable.stringValue,forKey:"acpExecutable"); UserDefaults.standard.set(self.arguments.stringValue,forKey:"acpArguments") }
+                if self.app?.uiTest != true { appDefaults.set(self.executable.stringValue,forKey:"acpExecutable"); appDefaults.set(self.arguments.stringValue,forKey:"acpArguments") }
             case .failure(let error): self.connection.stringValue = error.localizedDescription
             }
             self.refresh()
