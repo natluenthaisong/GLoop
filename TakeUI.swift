@@ -93,6 +93,10 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
     var firstSample = 0.0, scheduledStart = 0.0, lastSignal = 0.0, takeLength = 0.0
     var videoStarted = false
     var workingTake: GuitarTake?
+    /// The input a take is being recorded from, to tell its disconnection from any other device's.
+    var recordingInputID: String?
+    var inputsChanged = false
+    var deviceObservers: [NSObjectProtocol] = []
     var root: URL { app.support.appendingPathComponent("Takes",isDirectory: true) }
     var selectedChart: NoteChart? { mode.indexOfSelectedItem == 1 ? .stringChanges : mode.indexOfSelectedItem == 2 ? .picking : mode.indexOfSelectedItem == 3 ? customChart : nil }
 
@@ -148,11 +152,32 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
         let doc = TopDownView(), scroll = NSScrollView(); doc.translatesAutoresizingMaskIntoConstraints = false; content.translatesAutoresizingMaskIntoConstraints = false; scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.hasVerticalScroller = true; scroll.drawsBackground = false; scroll.documentView = doc; doc.addSubview(content); surface.addSubview(scroll)
         NSLayoutConstraint.activate([scroll.leadingAnchor.constraint(equalTo: surface.leadingAnchor),scroll.trailingAnchor.constraint(equalTo: surface.trailingAnchor),scroll.topAnchor.constraint(equalTo: surface.topAnchor),scroll.bottomAnchor.constraint(equalTo: surface.bottomAnchor),doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),content.leadingAnchor.constraint(equalTo: doc.leadingAnchor,constant: 20),content.trailingAnchor.constraint(equalTo: doc.trailingAnchor,constant: -20),content.topAnchor.constraint(equalTo: doc.topAnchor,constant: 20),content.bottomAnchor.constraint(equalTo: doc.bottomAnchor,constant: -20)])
+        // A recording cut off by GLoop closing is listed as an interrupted take before the list is shown.
+        let recovered = GuitarTake.recoverInterrupted(in: root)
         w.center(); refreshInputs(); modeChanged(); reloadTakes()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.04,repeats: true) { [weak self] _ in self?.tick() }
+        if recovered > 0 { state.stringValue = recovered == 1 ? "Recovered a recording that was cut off when GLoop closed. It is listed as an interrupted take." : "Recovered \(recovered) recordings that were cut off when GLoop closed. They are listed as interrupted takes." }
+        for name in [AVCaptureDevice.wasDisconnectedNotification,AVCaptureDevice.wasConnectedNotification] {
+            deviceObservers.append(NotificationCenter.default.addObserver(forName: name,object: nil,queue: .main) { [weak self] note in
+                guard let self, let device = note.object as? AVCaptureDevice, device.hasMediaType(.audio) else { return }
+                self.inputsChanged = true
+                if name == AVCaptureDevice.wasDisconnectedNotification, device.uniqueID == self.recordingInputID { self.inputLost("\(device.localizedName) was disconnected.") }
+            })
+        }
+        // Common modes: a held menu or a window resize must not stop the clock that ends a take at its length.
+        let clock = Timer(timeInterval: 0.04,repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(clock,forMode: .common); timer = clock
     }
     required init?(coder: NSCoder) { fatalError() }
+    deinit { deviceObservers.forEach(NotificationCenter.default.removeObserver) }
     var hasWork: Bool { phase.isWorking }
+    /// The recording input went away or stopped delivering audio. Keep what was played, or drop a take that had not started.
+    func inputLost(_ reason: String) {
+        switch phase.onInputLoss {
+        case .savePartial: finishTake(interrupted: true,notice: reason + " The part you played is saved as an interrupted take. Reconnect the input before recording again.",endedAt: lastSignal+0.15)
+        case .discard: cancelPreparation(reason + " Nothing was recorded. Reconnect the input and try again.")
+        case .ignore: break
+        }
+    }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if hasWork { state.stringValue = "Use Stop before closing. Your recording will be kept."; return false }
         referencePlayer?.stop(); guitarPlayer?.stop(); video.pause(true); return true
@@ -160,13 +185,14 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
     @objc func refreshInputs() {
         guard !hasWork else { return }
         let remembered = appDefaults.string(forKey: "takeInputUID")
-        devices = GuitarCapture.devices(); input.removeAllItems(); input.addItems(withTitles: devices.map(\.localizedName))
+        devices = GuitarCapture.devices(); Self.fill(input,titles: devices.map(\.localizedName))
         if let index = devices.firstIndex(where: { $0.uniqueID == remembered }) ?? devices.firstIndex(where: { $0.localizedName.contains("THR") }) { input.selectItem(at: index) }
         updateButtons()
     }
     @objc func inputChanged() { if devices.indices.contains(input.indexOfSelectedItem) { appDefaults.set(devices[input.indexOfSelectedItem].uniqueID,forKey: "takeInputUID") } }
     @objc func modeChanged() {
-        guard !hasWork else { return }
+        // Analysis of a saved take only reads; the target may be shown while it runs (it does on first open).
+        guard !hasWork || phase == .analyzing else { return }
         speedText.stringValue = String(format: "%.0f%%",speed.doubleValue)
         speed.isEnabled = selectedChart != nil; chartView.chart = selectedChart; chartView.report = nil; chartView.seconds = 0; chartView.speed = speed.doubleValue/100; chartView.needsDisplay = true; chartView.isHidden = selectedChart == nil
         chartView.setAccessibilityValue(selectedChart?.notes.enumerated().map { String(format: "Note %d: string %d, fret %d, at %.2f seconds, for %.2f seconds",$0.offset+1,$0.element.string+1,$0.element.fret,$0.element.time/chartView.speed,$0.element.duration/chartView.speed) }.joined(separator: "; ") ?? "")
@@ -177,6 +203,24 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
             video.open(URL(fileURLWithPath: clip.path)); video.setVolume(0); video.seek(app.prefs.a)
         } else { target.stringValue = "Open a video in GLoop, or choose a trainer exercise." }
         updateButtons()
+    }
+    /// One menu item per title, in order. `addItem(withTitle:)` removes an existing item with the same title,
+    /// which left the menu shorter than the list behind it and made later rows open a different take.
+    static func fill(_ popup: NSPopUpButton, titles: [String], toolTips: [String] = []) {
+        popup.removeAllItems()
+        for (index,title) in titles.enumerated() {
+            let item = NSMenuItem(title: title,action: nil,keyEquivalent: "")
+            if toolTips.indices.contains(index) { item.toolTip = toolTips[index] }
+            popup.menu?.addItem(item)
+        }
+        if !titles.isEmpty { popup.selectItem(at: 0) }
+    }
+    /// Removes the working files of a take that never got its details saved.
+    /// A folder with take details is a saved take and is never touched.
+    nonisolated static func discardUnsaved(_ folder: URL) {
+        guard !FileManager.default.fileExists(atPath: folder.appendingPathComponent("take.json").path) else { return }
+        for name in ["reference.wav","raw.caf",GuitarTake.partialName] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
+        try? FileManager.default.removeItem(at: folder)
     }
     func updateButtons() {
         record.isEnabled = !hasWork && devices.indices.contains(input.indexOfSelectedItem) && (selectedChart != nil || (app.smooth.ready && !app.audioBusy && app.practiceTarget != nil))
@@ -206,8 +250,10 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
         guard b>a, (b-a)/rate<=120 else { state.stringValue = "Choose a phrase up to two minutes long at this speed."; updateButtons(); return }
         let title = chart?.title ?? [app.selected?.song,app.selected?.title].compactMap { $0 }.joined(separator: " · ")
         let take = GuitarTake(title: title,sourcePath: chart == nil ? app.selected?.path : nil,a: a,b: b,speed: rate,pitch: pitch,inputName: device.localizedName,duration: (b-a)/rate,rawStart: 0,chart: chart)
+        recordingInputID = device.uniqueID
         let token = UUID(); generation = token; phase = .renderingReference; updateButtons()
-        let folder = take.folder(in: root)
+        // From here on this is the take a cancel discards, never an earlier one whose details could not be saved.
+        let folder = take.folder(in: root); workingTake = take
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { () -> AVAudioPCMBuffer in
                 try FileManager.default.createDirectory(at: folder,withIntermediateDirectories: true)
@@ -218,7 +264,8 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
                 try TakePCM.write(pcm,to: folder.appendingPathComponent("reference.wav")); return pcm
             }
             DispatchQueue.main.async {
-                guard self.generation == token else { return }
+                // Cancelled while rendering: the reference may have been written after the cancel cleaned up.
+                guard self.generation == token else { Self.discardUnsaved(folder); return }
                 do {
                     // Keep the selected take's buffers intact until the new take is saved.
                     _ = try result.get(); self.workingTake = take
@@ -228,6 +275,11 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
                     if let path = take.sourcePath { self.video.open(URL(fileURLWithPath: path)); self.video.setVolume(0); self.video.seek(a); self.video.setRate(Float(rate)) }
                     self.chartView.chart = chart; self.chartView.speed = rate; self.chartView.seconds = 0; self.chartView.report = nil
                     let capture = GuitarCapture(); self.capture = capture
+                    // Held by the capture, which is released when the take ends.
+                    capture.onFailure = { [weak capture] error in
+                        guard let capture, self.capture === capture else { return }
+                        self.inputLost(error.localizedDescription)
+                    }
                     capture.meter = { [weak self] peak,_ in
                         guard let self else { return }; self.lastSignal = GuitarCapture.hostNow
                         self.meter.doubleValue = Double(peak); self.meterText.stringValue = peak>0 ? String(format: "%.0f dBFS%@",20*log10(Double(peak)),peak>=0.99 ? " · clipping" : "") : "No signal"
@@ -241,9 +293,9 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
                             self.scheduledStart = GuitarCapture.hostNow+1
                             guard player.play(atTime: player.deviceCurrentTime+1) else { throw TakeError(message: "Reference playback could not start.") }
                             self.takeLength = take.duration; self.phase = .countIn; self.updateButtons()
-                        } catch { self.capture?.stop { _ in }; self.capture = nil; self.phase = .idle; self.state.stringValue = error.localizedDescription; self.updateButtons() }
+                        } catch { self.capture?.stop { _ in Self.discardUnsaved(folder) }; self.capture = nil; self.workingTake = nil; self.phase = .idle; self.state.stringValue = error.localizedDescription; self.updateButtons() }
                     }
-                } catch { self.phase = .idle; self.state.stringValue = error.localizedDescription; self.updateButtons() }
+                } catch { Self.discardUnsaved(folder); self.workingTake = nil; self.phase = .idle; self.state.stringValue = error.localizedDescription; self.updateButtons() }
             }
         }
     }
@@ -255,14 +307,23 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
         if phase.isCapturing {
             let elapsed = GuitarCapture.hostNow-scheduledStart
             if elapsed>=0 {
-                if phase == .countIn { phase = .recording }
+                if phase == .countIn {
+                    phase = .recording
+                    // From here the take is worth keeping: its details go to disk now, so audio captured
+                    // before a crash or force-quit can be listed again as an interrupted take.
+                    if var partial = workingTake { partial.rawStart = scheduledStart-firstSample; partial.interrupted = true; try? partial.savePartial(in: root) }
+                }
                 if !videoStarted { videoStarted = true; if workingTake?.sourcePath != nil { video.play() } }
                 chartView.seconds = min(takeLength,elapsed); chartView.needsDisplay = true
                 state.stringValue = "Recording \(stamp(min(takeLength,elapsed))) / \(stamp(takeLength)) · \(workingTake?.inputName ?? "")"
             }
-            if GuitarCapture.hostNow-lastSignal>2 { finishTake(interrupted: true,notice: "Input stopped sending audio. Partial take saved; reconnect USB before trying again.") }
+            if GuitarCapture.hostNow-lastSignal>2 { inputLost("The input stopped sending audio.") }
             else if elapsed>=takeLength+0.25 { finishTake(interrupted: false) }
-        } else { updateButtons() }
+        } else {
+            // Inputs that were connected or removed during a take show up once the recorder is free again.
+            if inputsChanged && !hasWork { inputsChanged = false; refreshInputs() }
+            updateButtons()
+        }
     }
     @objc func stopAction() {
         if phase == .recording { finishTake(interrupted: true); return }
@@ -274,33 +335,33 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
     func cancelPreparation(_ message: String) {
         generation = UUID(); referencePlayer?.stop()
         let folder = workingTake?.folder(in: root); workingTake = nil
-        let discard = {
-            // Only the unstarted take's own working files: a folder with take details is a saved take and is never touched.
-            guard let folder, !FileManager.default.fileExists(atPath: folder.appendingPathComponent("take.json").path) else { return }
-            for name in ["reference.wav","raw.caf"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
-            try? FileManager.default.removeItem(at: folder)
-        }
+        // Only the unstarted take's own working files.
+        let discard = { if let folder { Self.discardUnsaved(folder) } }
         if let capture { capture.stop { _ in discard() } } else { discard() }
         capture = nil; phase = .idle; state.stringValue = message; updateButtons()
     }
     /// The input never confirmed it stopped. Record what is known so the window, Stop and Quit work again.
     func abandonSave(_ message: String) {
         guard phase == .saving, var take = savingTake else { return }
-        take.interrupted = true; savingTake = nil; capture = nil
+        take.interrupted = true; savingTake = nil; capture = nil; workingTake = nil
         let saved = (try? take.save(in: root)) != nil
         phase = .idle; if saved { reloadTakes(select: take.id) }
         state.stringValue = message; updateButtons()
     }
-    func finishTake(interrupted: Bool, notice: String? = nil) {
+    /// `endedAt` is when audio last arrived, for a take that ended because the input went quiet:
+    /// the silence between then and noticing it is not part of the take.
+    func finishTake(interrupted: Bool, notice: String? = nil, endedAt: Double? = nil) {
         guard phase.isCapturing, var take = workingTake else { return }
         phase = .saving; referencePlayer?.stop(); video.pause(true)
         take.rawStart = scheduledStart-firstSample
-        take.duration = min(take.duration,max(0.05,GuitarCapture.hostNow-scheduledStart))
+        take.duration = min(take.duration,max(0.05,min(GuitarCapture.hostNow,endedAt ?? .infinity)-scheduledStart))
         take.interrupted = interrupted; savingTake = take; updateButtons()
         capture?.stop { result in
             // A save that was already abandoned at its deadline has been written as interrupted.
             guard self.phase == .saving, self.savingTake?.id == take.id else { return }
-            self.capture = nil; self.savingTake = nil
+            // The take is finished either way. If its details cannot be saved below, its audio stays in the
+            // Takes folder, and a later cancelled recording must not mistake that folder for its own.
+            self.capture = nil; self.savingTake = nil; self.workingTake = nil
             var notice = notice
             do {
                 if case .failure(let error) = result { take.interrupted = true; notice = "Partial take saved. \(error.localizedDescription)" }
@@ -312,8 +373,9 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
         }
     }
     func reloadTakes(select id: UUID? = nil) {
-        takes = GuitarTake.load(in: root); history.removeAllItems()
-        for take in takes { history.addItem(withTitle: "\(take.date.formatted(date: .abbreviated,time: .shortened)) · \(take.title)"); history.lastItem?.toolTip = take.title }
+        takes = GuitarTake.load(in: root)
+        // Seconds tell apart takes recorded in the same minute, which is the usual case when repeating a phrase.
+        Self.fill(history,titles: takes.map { "\($0.date.formatted(date: .abbreviated,time: .standard)) · \($0.title)" },toolTips: takes.map(\.title))
         if let id, let i = takes.firstIndex(where: { $0.id == id }) { history.selectItem(at: i) }
         if !takes.isEmpty { selectTake() } else { history.addItem(withTitle: "No recordings yet") }
     }

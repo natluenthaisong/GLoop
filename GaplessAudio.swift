@@ -18,6 +18,13 @@ final class GaplessAudio {
     private var start = 0.0, end = 0.0, firstStart = 0.0, firstLength = 0.0
     private var limit = 0
     private var cachedTime = 0.0
+    private var heardTime = 0.0
+    private var outputObserver: NSObjectProtocol?
+    /// Runs on the main thread after macOS stopped the engine because the output device changed
+    /// (headphones unplugged, another default output). Audio queued on the node is discarded with it.
+    var onOutputChange: (() -> Void)?
+    /// Whether playback was asked for; unlike `isPlaying` this survives the engine stopping underneath.
+    private(set) var wantsPlayback = false
     var configured = false
     var ready: Bool { buffer != nil }
     var isPlaying: Bool { node.isPlaying }
@@ -34,8 +41,10 @@ final class GaplessAudio {
         engine.connect(node,to: stretch,format: format)
         engine.connect(stretch,to: engine.mainMixerNode,format: format)
         stretch.overlap = 8
+        outputObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,object: engine,queue: .main) { [weak self] _ in self?.onOutputChange?() }
     }
-    func clear() { node.stop(); pitchSemitones = 0; buffer = nil; held = []; configured = false; cachedTime = 0 }
+    deinit { if let outputObserver { NotificationCenter.default.removeObserver(outputObserver) } }
+    func clear() { node.stop(); pitchSemitones = 0; buffer = nil; held = []; configured = false; cachedTime = 0; heardTime = 0; wantsPlayback = false }
     func shutdown() { clear(); engine.stop() }
     static func prepare(_ source: AVAudioPCMBuffer, a: Double, b: Double) -> PreparedPhrase {
         let lo = max(0,min(Int(a*48000),Int(source.frameLength)-1))
@@ -47,26 +56,45 @@ final class GaplessAudio {
         phraseCache = prepared
     }
     var consumed: Double {
-        if let t = node.lastRenderTime, let p = node.playerTime(forNodeTime: t) {
+        // An engine that has not rendered yet can hand back a time with no valid fields; asking the
+        // node to convert it raises an Objective-C exception that Swift cannot catch.
+        if let t = node.lastRenderTime, t.isSampleTimeValid || t.isHostTimeValid, let p = node.playerTime(forNodeTime: t) {
             cachedTime = max(cachedTime,Double(p.sampleTime)/p.sampleRate)
         }
         return cachedTime
     }
-    var completed: Int {
+    /// The time-pitch unit reads ahead of what it has played: the node is consumed 60–100 ms of
+    /// source audio before that audio is heard, more at higher speeds and with the render block
+    /// size (`selfTest` measures it). This is the part that is always present; taking it off
+    /// `consumed` keeps the playhead, loop count, metronome and video from running ahead of the sound.
+    static func readAhead(rate: Double) -> Double { 0.045+0.03*min(1.25,max(0.25,rate)) }
+    /// After the last repeat the node feeds silence, and that silence is what pushes the repeat's tail
+    /// out of the unit. The play limit is reported once this much of it has been consumed (the tail
+    /// measured 80–88 ms of source time at 25–100%), so pausing there no longer cuts the ending.
+    static let drain = 0.11
+    /// Seconds of source audio heard since `configure`. A paused node feeds the unit silence,
+    /// which plays out what had been read, so nothing is held back while paused.
+    var heard: Double {
         let t = consumed
+        heardTime = max(heardTime,node.isPlaying ? t-Self.readAhead(rate: rate) : t)
+        return heardTime
+    }
+    var completed: Int {
+        let t = heard
         guard configured, t >= firstLength, end > start else { return 0 }
         let n = 1 + Int((t-firstLength)/(end-start))
-        return limit > 0 ? min(limit,n) : n
+        guard limit > 0, n >= limit else { return n }
+        return cachedTime >= firstLength+Double(limit-1)*(end-start)+Self.drain ? limit : limit-1
     }
     var position: Double {
         guard configured else { return firstStart }
-        let t = consumed
+        let t = heard
         if limit > 0 && t >= firstLength+Double(limit-1)*(end-start) { return end }
         if t < firstLength { return firstStart+t }
         return start+(t-firstLength).truncatingRemainder(dividingBy: end-start)
     }
     func configure(a: Double,b: Double,position: Double,plays: Int) {
-        node.stop(); stretch.auAudioUnit.reset(); cachedTime = 0; held = []; configured = false
+        node.stop(); stretch.auAudioUnit.reset(); cachedTime = 0; heardTime = 0; held = []; configured = false; wantsPlayback = false
         guard let buffer else { return }
         let lo = max(0,min(Int(a*48000),Int(buffer.frameLength)-1))
         let hi = min(Int(buffer.frameLength),max(lo+1,Int((b*48000).rounded())))
@@ -88,8 +116,10 @@ final class GaplessAudio {
         else if plays > 1 { for _ in 1..<plays { node.scheduleBuffer(phrase,at: nil,options: []) } }
         configured = true
     }
-    func play() throws { if !engine.isRunning { try engine.start() }; node.play() }
-    func pause() { _ = consumed; node.pause() }
+    /// The position is on B, where only a frame is left to play (for example after the play limit was reached).
+    var atPhraseEnd: Bool { configured && firstLength <= 0.025 }
+    func play() throws { if !engine.isRunning { try engine.start() }; node.play(); wantsPlayback = true }
+    func pause() { _ = heard; node.pause(); wantsPlayback = false }
     /// Keep the prepared phrase alive for the duration of the scheduled view.
     static func view(_ source: AVAudioPCMBuffer, from: Int, to: Int) -> AVAudioPCMBuffer {
         let list = AudioBufferList.allocate(maximumBuffers: Int(source.format.channelCount))
@@ -226,6 +256,93 @@ final class GaplessAudio {
             }
             audio.shutdown()
         }
-        print("PASS smooth audio: retained-view samples/lifetime, cache invalidation, full/partial continuous repeats at 100%/75%, finite count, pause, seek and unlimited setup")
+        try clockTest()
+        print("PASS smooth audio: retained-view samples/lifetime, cache invalidation, full/partial continuous repeats at 100%/75%, finite count, pause, seek and unlimited setup; position within 15 ms of the sound at 25–125%, last repeat played out, start from the phrase end, and recovery after the output device changes")
+    }
+    /// The reported position against what is actually rendered, at the block size of a 48 kHz device.
+    static func clockTest() throws {
+        func make(_ audio: GaplessAudio, seconds: Double, _ sample: (Int) -> Float) {
+            let n = Int(seconds*48000), source = AVAudioPCMBuffer(pcmFormat: audio.format,frameCapacity: AVAudioFrameCount(n))!
+            source.frameLength = AVAudioFrameCount(n)
+            for c in 0..<2 { for i in 0..<n { source.floatChannelData![c][i] = sample(i) } }
+            audio.buffer = source
+        }
+        func tone(_ i: Int) -> Float { Float(0.4*sin(2*Double.pi*440*Double(i)/48000)) }
+        func peak(_ buffer: AVAudioPCMBuffer) -> Float { (0..<Int(buffer.frameLength)).reduce(Float(0)) { max($0,abs(buffer.floatChannelData![0][$1])) } }
+        let out = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!,frameCapacity: 512)!
+        for rate in [0.25,0.5,0.75,0.76,1.0,1.25] {
+            // A 2 ms burst at 1 s and 3 s: where does `position` say we are when each one is heard?
+            let audio = GaplessAudio(), bursts = [1.0,3.0]
+            make(audio,seconds: 4) { i in bursts.contains { (Int($0*48000)..<Int($0*48000)+96).contains(i) } ? Float(0.8*sin(2*Double.pi*2000*Double(i)/48000)) : 0 }
+            audio.rate = rate; audio.configure(a: 0,b: 4,position: 0,plays: 1)
+            try audio.engine.enableManualRenderingMode(.offline,format: audio.format,maximumFrameCount: 512)
+            try audio.play()
+            var samples: [Float] = [], reported = [0.0], raw = [0.0]
+            while samples.count < Int(3.6/rate*48000) {
+                guard try audio.engine.renderOffline(512,to: out) == .success else { throw BPMError.message("Offline clock render failed") }
+                samples += Array(UnsafeBufferPointer(start: out.floatChannelData![0],count: Int(out.frameLength)))
+                reported.append(audio.position); raw.append(audio.consumed)
+            }
+            for burst in bursts {
+                let lo = Int((burst-0.3)/rate*48000), hi = min(samples.count,Int((burst+0.6)/rate*48000))
+                var weight = 0.0, moment = 0.0
+                for i in lo..<hi { let e = Double(samples[i]*samples[i]); weight += e; moment += e*Double(i) }
+                let center = moment/max(weight,1e-12), block = Int(center)/512, part = center/512-Double(block)
+                let shown = reported[block]+(reported[block+1]-reported[block])*part, consumed = raw[block]+(raw[block+1]-raw[block])*part
+                precondition(consumed-burst-0.001 > 0.05,"The read-ahead this test measures is gone at rate \(rate); revisit readAhead")
+                precondition(abs(shown-burst-0.001) < 0.015,"Position is \(Int(((shown-burst)*1000).rounded())) ms from the sound at rate \(rate)")
+            }
+            audio.shutdown()
+        }
+        for rate in [0.25,0.75,1.0] {
+            // The play limit may only be reported once the last repeat has left the time-pitch unit.
+            let audio = GaplessAudio(); make(audio,seconds: 0.5,tone)
+            audio.rate = rate; audio.configure(a: 0,b: 0.5,position: 0,plays: 2)
+            try audio.engine.enableManualRenderingMode(.offline,format: audio.format,maximumFrameCount: 512)
+            try audio.play()
+            var rendered = 0
+            while audio.completed < 2 {
+                guard try audio.engine.renderOffline(512,to: out) == .success else { throw BPMError.message("Offline tail render failed") }
+                rendered += 512; precondition(Double(rendered)/48000 < 1.0/rate+0.6,"The play limit was reported too late at rate \(rate)")
+            }
+            audio.pause()
+            var left: Float = 0
+            for _ in 0..<60 { _ = try audio.engine.renderOffline(512,to: out); left = max(left,peak(out)) }
+            precondition(left < 0.01,"The last repeat was cut short at rate \(rate)")
+            audio.shutdown()
+        }
+        do {
+            // After the last play the app may be asked to play again from the phrase end; one frame is all that is left there.
+            let audio = GaplessAudio(); make(audio,seconds: 1,tone)
+            audio.configure(a: 0.2,b: 0.7,position: 0.7,plays: 5)
+            precondition(audio.atPhraseEnd,"A position on B must be reported as the phrase end")
+            audio.configure(a: 0.2,b: 0.7,position: 0.45,plays: 5)
+            precondition(!audio.atPhraseEnd)
+        }
+        do {
+            // macOS stops the engine when the output device changes. Queue the loop again from where it was heard.
+            let audio = GaplessAudio(); make(audio,seconds: 2,tone)
+            audio.configure(a: 0,b: 2,position: 0,plays: 0)
+            try audio.engine.enableManualRenderingMode(.offline,format: audio.format,maximumFrameCount: 512)
+            try audio.play()
+            for _ in 0..<47 { _ = try audio.engine.renderOffline(512,to: out) }
+            let before = audio.position
+            audio.engine.stop()
+            precondition(audio.wantsPlayback,"Playback intent must survive the engine stopping")
+            var handled = false
+            audio.onOutputChange = { [unowned audio] in
+                handled = true
+                let resume = audio.wantsPlayback
+                audio.configure(a: 0,b: 2,position: audio.position,plays: 0)
+                if resume { try? audio.play() }
+            }
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange,object: audio.engine)
+            precondition(handled && audio.wantsPlayback,"The output change was not handled")
+            var loud: Float = 0
+            for _ in 0..<47 { _ = try audio.engine.renderOffline(512,to: out); loud = max(loud,peak(out)) }
+            precondition(loud > 0.2,"Playback stayed silent after the output device changed")
+            precondition(abs(audio.position-before-0.5) < 0.03,"Playback did not continue from where it was heard")
+            audio.onOutputChange = nil; audio.shutdown()
+        }
     }
 }

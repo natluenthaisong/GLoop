@@ -27,6 +27,31 @@ struct GuitarTake: Codable {
     func save(in root: URL) throws {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
         try encoder.encode(self).write(to: folder(in: root).appendingPathComponent("take.json"),options: .atomic)
+        try? FileManager.default.removeItem(at: folder(in: root).appendingPathComponent(Self.partialName))
+    }
+    /// Details written when the phrase starts and removed once the take is saved. If GLoop is closed in
+    /// between (a crash, a force-quit), they let the captured audio be listed instead of being orphaned.
+    static let partialName = "take.partial.json"
+    func savePartial(in root: URL) throws {
+        try JSONEncoder().encode(self).write(to: folder(in: root).appendingPathComponent(Self.partialName),options: .atomic)
+    }
+    /// Lists recordings that were cut off by GLoop closing as interrupted takes, as long as what was
+    /// captured reaches into the phrase. Audio files are only read. Returns how many were recovered.
+    static func recoverInterrupted(in root: URL) -> Int {
+        var recovered = 0
+        for folder in (try? FileManager.default.contentsOfDirectory(at: root,includingPropertiesForKeys: nil)) ?? [] {
+            let partial = folder.appendingPathComponent(partialName), raw = folder.appendingPathComponent("raw.caf")
+            guard !FileManager.default.fileExists(atPath: folder.appendingPathComponent("take.json").path),
+                  FileManager.default.fileExists(atPath: folder.appendingPathComponent("reference.wav").path),
+                  let data = try? Data(contentsOf: partial), var take = try? JSONDecoder().decode(Self.self,from: data),
+                  take.version == 1, folder.lastPathComponent == take.id.uuidString, take.rawStart.isFinite,
+                  let file = try? AVAudioFile(forReading: raw), file.fileFormat.sampleRate > 0 else { continue }
+            let captured = Double(file.length)/file.fileFormat.sampleRate-take.rawStart
+            guard captured >= 0.05 else { continue }
+            take.duration = min(take.duration,captured); take.interrupted = true
+            if (try? take.save(in: root)) != nil { recovered += 1 }
+        }
+        return recovered
     }
     static func load(in root: URL) -> [GuitarTake] {
         ((try? FileManager.default.contentsOfDirectory(at: root,includingPropertiesForKeys: nil)) ?? []).compactMap { folder in
@@ -65,7 +90,9 @@ enum TakePCM {
         let file = try AVAudioFile(forWriting: url,settings: settings)
         try file.write(from: pcm)
     }
-    static func read(_ url: URL) throws -> AVAudioPCMBuffer { try NativeAudio.decode(url.path,sampleRate: 48000,channels: 2,limit: 130) }
+    /// A take needs at most its lead-in, two minutes and the alignment range. A capture that ran longer
+    /// (its stop was delayed) is read up to that point instead of being refused for good.
+    static func read(_ url: URL) throws -> AVAudioPCMBuffer { try NativeAudio.decode(url.path,sampleRate: 48000,channels: 2,limit: 140,truncate: true) }
     static func empty(seconds: Double) -> AVAudioPCMBuffer {
         let n = AVAudioFrameCount(max(1,(seconds*rate).rounded()))
         let pcm = AVAudioPCMBuffer(pcmFormat: format,frameCapacity: n)!
@@ -159,8 +186,20 @@ final class GuitarCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
     private var recordingError: Error?
     private var started: ((Result<Double,Error>) -> Void)?
     private var meterAt = 0.0
+    private var runtimeObserver: NSObjectProtocol?
     var meter: ((Float,Float?) -> Void)?
+    /// Called on the main thread when capture fails after audio had started arriving: the input was
+    /// unplugged, dropped samples, or the session reported an error. Nothing more is written after it.
+    var onFailure: ((Error) -> Void)?
     var active = false
+    override init() {
+        super.init()
+        runtimeObserver = NotificationCenter.default.addObserver(forName: .AVCaptureSessionRuntimeError,object: session,queue: nil) { [weak self] note in
+            let detail = (note.userInfo?[AVCaptureSessionErrorKey] as? Error)?.localizedDescription
+            self?.queue.async { if self?.active == true { self?.fail(TakeError(message: "The audio input stopped" + (detail.map { ": " + $0 } ?? ". Check its connection."))) } }
+        }
+    }
+    deinit { if let runtimeObserver { NotificationCenter.default.removeObserver(runtimeObserver) } }
     static func devices() -> [AVCaptureDevice] { AVCaptureDevice.devices(for: .audio) }
     static var hostNow: Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
     func start(device: AVCaptureDevice, url: URL, completion: @escaping (Result<Double,Error>) -> Void) {
@@ -186,8 +225,10 @@ final class GuitarCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
         }
     }
     private func fail(_ error: Error) {
+        guard recordingError == nil else { return }
         recordingError = error
         if let callback = started { started = nil; DispatchQueue.main.async { callback(.failure(error)) } }
+        else { DispatchQueue.main.async { [weak self] in self?.onFailure?(error) } }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard active, recordingError == nil, let file, let description = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }

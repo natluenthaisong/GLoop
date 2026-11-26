@@ -119,10 +119,18 @@ final class ACPClient {
     }
     private func request(_ method: String,params: [String:Any],timeout: Double? = nil,completion: @escaping Reply) {
         nextID += 1; let id = nextID
-        let timer = DispatchWorkItem { [weak self] in self?.fail("The agent timed out. Reconnect to try again.") }
-        pending[id] = (completion,timer)
-        DispatchQueue.main.asyncAfter(deadline: .now()+(timeout ?? requestTimeout),execute: timer)
+        pending[id] = (completion,deadline(timeout ?? requestTimeout))
         send(["jsonrpc":"2.0","id":id,"method":method,"params":params])
+    }
+    private func deadline(_ seconds: Double) -> DispatchWorkItem {
+        let timer = DispatchWorkItem { [weak self] in self?.fail("The agent timed out. Reconnect to try again.") }
+        DispatchQueue.main.asyncAfter(deadline: .now()+seconds,execute: timer)
+        return timer
+    }
+    /// The timeout is for an agent that has gone quiet. One that is still sending its reply gets the full
+    /// allowance again with each piece; the reply-length limit bounds how long that can go on.
+    private func extendDeadlines() {
+        for (id,(completion,timer)) in pending { timer.cancel(); pending[id] = (completion,deadline(requestTimeout)) }
     }
     private func send(_ message: [String:Any]) {
         guard let input, let bytes = try? JSONSerialization.data(withJSONObject: message), bytes.count <= 12_000_000 else { fail("The agent message is too large or the connection is closed."); return }
@@ -163,6 +171,7 @@ final class ACPClient {
                   let content = update["content"] as? [String:Any], content["type"] as? String == "text", let text = content["text"] as? String else { return }
             receivedText += text.utf8.count
             guard receivedText <= 65_536 else { fail("The agent reply was too long. Ask for one short trim suggestion."); return }
+            extendDeadlines()
             onText?(text)
         } else if let id = message["id"] as? Int, let (completion,timer) = pending.removeValue(forKey:id) {
             timer.cancel()

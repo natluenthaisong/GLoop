@@ -28,6 +28,12 @@ struct PracticeSession: Codable {
 struct PracticeStatsData: Codable {
     var version = 1
     var sessions: [PracticeSession] = []
+    /// History recorded for a video at its old location stays with the section once the video is located.
+    mutating func relocate(from old: String, to new: String) -> Int {
+        var count = 0
+        for i in sessions.indices where sessions[i].clip.path == old { sessions[i].clip.path = new; count += 1 }
+        return count
+    }
 }
 
 /// All mutations occur on the main thread. The playback clock, not a wall timer,

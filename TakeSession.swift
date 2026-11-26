@@ -22,6 +22,16 @@ enum TakePhase: Equatable {
     var isPreparing: Bool {
         switch self { case .askingPermission, .renderingReference, .openingInput: return true; default: return false }
     }
+    enum InputLoss { case ignore, discard, savePartial }
+    /// What losing the input means in each phase: it was unplugged, it failed, or it sent nothing for two seconds.
+    var onInputLoss: InputLoss {
+        switch self {
+        // Nothing of the phrase has been played yet, so there is no take to keep.
+        case .openingInput, .countIn: return .discard
+        case .recording: return .savePartial
+        default: return .ignore
+        }
+    }
     /// Seconds a phase may last before it is reported as stuck. Nil where the length is the user's choice or the phase reports its own failures.
     var deadline: Double? {
         switch self {
@@ -103,6 +113,9 @@ enum ClipAudioLoad {
         }
         require(TakePhase.askingPermission.status?.contains("microphone") == true && TakePhase.openingInput("Spark 40 USB").status?.contains("Spark 40 USB") == true,"Waiting phases name what they wait for")
         require(TakePhase.askingPermission.deadline == nil && TakePhase.recording.deadline == nil,"The permission prompt and the recording itself have no deadline")
-        print("PASS: decode retry on timeout, immediate failure on unreadable files, stale-result drop on clip change, request generations, recorder phases and deadlines")
+        require(TakePhase.recording.onInputLoss == .savePartial,"An input lost while playing keeps what was played")
+        require(TakePhase.countIn.onInputLoss == .discard && TakePhase.openingInput("Spark 40 USB").onInputLoss == .discard,"An input lost before the phrase starts leaves no take")
+        for phase in [TakePhase.idle,.askingPermission,.renderingReference,.saving,.analyzing,.exporting] { require(phase.onInputLoss == .ignore,"\(phase) has no open input to lose") }
+        print("PASS: decode retry on timeout, immediate failure on unreadable files, stale-result drop on clip change, request generations, recorder phases, deadlines and input loss")
     }
 }

@@ -100,11 +100,11 @@ final class LibraryBrowserView: StudioStartSurface, NSTableViewDataSource, NSTab
     }
     var chosen: Clip? { rows.indices.contains(sections.selectedRow) ? rows[sections.selectedRow] : nil }
     func updateSelection() {
-        guard let clip = chosen else { selection.stringValue = "Choose a song, then a section."; open.isEnabled = false; return }
+        guard let clip = chosen else { selection.stringValue = "Choose a song, then a section."; open.title = "Open section"; open.isEnabled = false; return }
         let missing = app.missingPaths.contains(clip.path)
         let settings = app.saved.settings[clip.path] ?? ClipSettings()
-        selection.stringValue = missing ? "Video missing. Open it again from its new location." : "\(practiceSpeed(settings.speed)) speed · \(stamp(clip.duration)) · Return opens the section"
-        open.isEnabled = !missing
+        selection.stringValue = missing ? "Video missing. Locate it to keep this section's settings and history." : "\(practiceSpeed(settings.speed)) speed · \(stamp(clip.duration)) · Return opens the section"
+        open.title = missing ? "Locate video…" : "Open section"; open.isEnabled = true
     }
     @objc func scopeChanged() { selectedSong = nil; refresh() }
     func controlTextDidChange(_ obj: Notification) { selectedSong = nil; refresh() }
@@ -149,8 +149,9 @@ final class LibraryBrowserView: StudioStartSurface, NSTableViewDataSource, NSTab
         refresh()
     }
     @objc func openSelected() {
-        guard let clip = chosen, !app.missingPaths.contains(clip.path) else { return }
+        guard let clip = chosen else { return }
         guard app.takesWindow?.hasWork != true else { app.takesWindow?.showWindow(nil); return }
+        if app.missingPaths.contains(clip.path) { app.locateVideo(for: clip); return }
         app.leaveLibrary(); app.song.selectItem(withTitle: clip.song); app.search.stringValue = ""; app.filter(); app.load(clip)
         app.window.makeFirstResponder(app.video)
     }

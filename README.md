@@ -95,7 +95,9 @@ It is an array of objects with `title`, `song`, absolute `path`, and `duration`
 On the **Start practicing** screen, choose **Play this section** (or press
 **Return**) to play the remembered section with its saved settings. Choose
 **Choose another section…** to browse the library by song or lesson. If the library is empty,
-choose **Open a video…**; **Locate video…** appears when a saved video is missing.
+choose **Open a video…**. **Locate video…** appears when a saved video is missing: choose the
+file at its new location and the section keeps its loop, speed, tempo, pitch, favorite and
+practice history.
 
 In the player, set **Speed** on the right to a comfortable pace. Drag across
 the waveform and turn on **Repeat** to practice a short phrase. Use **Set up a
@@ -125,9 +127,12 @@ practice history; favorites and recent opens are remembered between launches.
 Press **Return**, double-click a section, or choose **Open section** to load it
 paused with its saved settings. Press **Space** in the player to begin. Browsing
 pauses playback; **Back** returns to Start or the player. **⌘F** focuses search,
-and **Down** from search moves into the sections. If a video is missing, use
-**Open video…** to open it from its new location. Empty lists explain how to
-find or add sections. During recording or export, Library access returns to
+and **Down** from search moves into the sections. If a video is missing, the
+button reads **Locate video…** (also **File → Locate Missing Video…** for the
+section chosen in the player's list). Choose the file where it is now; the entry is
+updated in place instead of being added again, and GLoop asks first when the file's
+length differs from the section's. Saved takes keep the location they were recorded
+from. Empty lists explain how to find or add sections. During recording or export, Library access returns to
 Record & Compare so the active target stays protected.
 
 Library search/order/filter checks: `dist/GLoop.app/Contents/MacOS/GLoop --library-test`.
@@ -231,6 +236,12 @@ are damaged, GLoop preserves the unreadable file and attempts backup recovery.
 
 Audio clips up to 20 minutes are decoded once and queued in memory. Repeats do
 not seek the audio node. Short edge ramps reduce clicks without adding a pause.
+The speed/pitch unit reads 60–100 ms of audio ahead of what it plays; the playhead,
+loop count, metronome and video follow the sound rather than what has been read, and
+the last repeat plays out before playback stops. When the audio output changes
+(headphones unplugged, another output chosen) the loop is queued again on the new
+output and keeps playing; this has been checked with a simulated engine stop, not
+with real hardware.
 Silence inside the recording remains; trim it with A/B markers. Video still seeks,
 so it may briefly freeze at a boundary. Longer files or failed audio preparation
 fall back to native video-player audio and may have a loop gap. Videos without
@@ -267,7 +278,10 @@ dist/GLoop.app/Contents/MacOS/GLoop --gapless-test
 ```
 
 These check settings, loop counts, BPM estimation, metronome timing, and offline
-rendered audio across loop joins. `--launch-timing` prints launch milestones for
+rendered audio across loop joins. `--gapless-test` also renders bursts at 25–125% speed
+and checks that the reported position is within 15 ms of the sound, that the last
+repeat is not cut short, and that playback resumes after the engine is stopped the
+way an output change stops it. `--launch-timing` prints launch milestones for
 the installed library without saving anything, and `--switch-timing a.mp4 b.mp4 …`
 reports how long rapid clip switching takes until the last clip is ready.
 `--ui-test --ui-test-file a.mp4 … --ui-test-snapshots DIR` opens a test library and
@@ -373,8 +387,15 @@ shorter A–B range. Reference volume is independent of the captured guitar.
 Practice audio uses the Mac’s selected output; GLoop adds no live input monitoring.
 Watch the input meter and lower the USB recording level if it clips. **Stop**
 saves a partial take; interrupted takes can be replayed but are not scored.
+If the input is unplugged or stops sending audio while you play, the part you
+played is saved as an interrupted take that ends where the audio ended; before the
+phrase starts, nothing is kept. If GLoop itself is closed mid-take (a crash or a
+force-quit), the recording is listed as an interrupted take the next time the
+recorder opens. The input list follows devices as they are connected or removed.
 
 Select a saved take and listen to **Your guitar**, **Reference** or **Both**.
+Takes are listed with the time to the second, so several takes of one phrase in the
+same minute each keep their own row.
 The saved target shows the phrase boundaries, speed, pitch and input used for
 that recording. Guitar gain offers **1×, 2×, 4× and 8×** for listening and export,
 without modifying the original capture. Waveform heights are scaled separately.

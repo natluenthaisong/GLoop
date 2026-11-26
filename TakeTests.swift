@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import AVFoundation
 
 /// Optimized builds trap on `precondition` without printing why; a test must say what failed.
@@ -96,5 +97,60 @@ func takeTests() async throws {
     for failure in analysis.failures { print("FAIL: \(failure)") }
     require(analysis.failures.isEmpty,"Take analysis checks failed")
     print("Take analysis checks: \(analysis.passed) passed")
-    print("Take tests passed: chart pitches/timing, wrong notes, silence, latency correction, speed/pitch rendering, persistence, audio and MP4 exports, overwrite protection, failed and cancelled exports, failed saves and unreadable takes without data loss.")
+    // Two takes of one phrase in the same minute used to share a menu title; the menu then lost a row.
+    await MainActor.run {
+        let popup = NSPopUpButton()
+        TakesWindow.fill(popup,titles: ["16 Nov 2026 at 9:41 · Intro","16 Nov 2026 at 9:41 · Intro","16 Nov 2026 at 9:40 · Intro"],toolTips: ["Intro","Intro","Intro"])
+        require(popup.numberOfItems == 3 && popup.indexOfSelectedItem == 0,"Every take keeps its own row in the saved-takes menu")
+        popup.removeAllItems(); for title in ["Same","Same","Other"] { popup.addItem(withTitle: title) }
+        require(popup.numberOfItems == 2,"The menu behaviour this guards against has changed; revisit TakesWindow.fill")
+    }
+    // A capture that ran past two minutes (its stop was delayed) must still open.
+    let long = root.appendingPathComponent("long.caf")
+    try TakePCM.write(TakePCM.empty(seconds: 150),to: long)
+    let longRead = try TakePCM.read(long)
+    require(abs(Double(longRead.frameLength)/48000-140) < 0.1,"A capture longer than a take can use is read up to the usable length")
+    // Working files of a take that never started are removed; a saved take's folder never is.
+    var abandoned = take; abandoned.id = UUID()
+    let abandonedFolder = abandoned.folder(in: root)
+    try FileManager.default.createDirectory(at: abandonedFolder,withIntermediateDirectories: true)
+    try TakePCM.write(TakePCM.empty(seconds: 0.1),to: abandonedFolder.appendingPathComponent("reference.wav"))
+    TakesWindow.discardUnsaved(abandonedFolder)
+    require(!FileManager.default.fileExists(atPath: abandonedFolder.path),"An unstarted take leaves no folder behind")
+    try FileManager.default.createDirectory(at: abandonedFolder,withIntermediateDirectories: true)
+    try TakePCM.write(TakePCM.empty(seconds: 0.1),to: abandonedFolder.appendingPathComponent("raw.caf")); try abandoned.save(in: root)
+    TakesWindow.discardUnsaved(abandonedFolder)
+    require(FileManager.default.fileExists(atPath: abandonedFolder.appendingPathComponent("raw.caf").path) && FileManager.default.fileExists(atPath: abandonedFolder.appendingPathComponent("take.json").path),"A saved take is never discarded")
+    try FileManager.default.removeItem(at: abandonedFolder)
+    // A recording cut off by GLoop closing: its details were written when the phrase started, its audio is on disk.
+    func bytes(_ folder: URL) -> [Data?] { ["raw.caf","reference.wav"].map { try? Data(contentsOf: folder.appendingPathComponent($0)) } }
+    func cutOff(planned: Double, rawStart: Double, captured: Double) throws -> GuitarTake {
+        var cut = take; cut.id = UUID(); cut.duration = planned; cut.rawStart = rawStart; cut.interrupted = true
+        let folder = cut.folder(in: root)
+        try FileManager.default.createDirectory(at: folder,withIntermediateDirectories: true)
+        try TakePCM.write(TakePCM.empty(seconds: captured),to: folder.appendingPathComponent("raw.caf"))
+        try TakePCM.write(TakePCM.empty(seconds: planned),to: folder.appendingPathComponent("reference.wav"))
+        try cut.savePartial(in: root)
+        return cut
+    }
+    let listedBefore = GuitarTake.load(in: root).count
+    let playedPart = try cutOff(planned: 5,rawStart: 0.5,captured: 2), neverStarted = try cutOff(planned: 5,rawStart: 0.5,captured: 0.52)
+    let playedBytes = bytes(playedPart.folder(in: root)), unstartedBytes = bytes(neverStarted.folder(in: root))
+    require(GuitarTake.load(in: root).count == listedBefore,"A recording in progress is not listed as a take")
+    require(GuitarTake.recoverInterrupted(in: root) == 1,"Only the recording that reached into the phrase is recovered")
+    let recoveredTake = GuitarTake.load(in: root).first { $0.id == playedPart.id }
+    require(recoveredTake?.interrupted == true && abs((recoveredTake?.duration ?? 0)-1.5) < 0.001 && recoveredTake?.rawStart == 0.5,"A recovered take is interrupted and as long as the audio that was captured")
+    require(!FileManager.default.fileExists(atPath: playedPart.folder(in: root).appendingPathComponent(GuitarTake.partialName).path),"Recovery happens once")
+    require(bytes(playedPart.folder(in: root)) == playedBytes && bytes(neverStarted.folder(in: root)) == unstartedBytes,"Recovery only reads the audio")
+    require(!GuitarTake.load(in: root).contains { $0.id == neverStarted.id } && FileManager.default.fileExists(atPath: neverStarted.folder(in: root).appendingPathComponent("raw.caf").path),"Audio that never reached the phrase is left alone and not listed")
+    require((try? TakeComparison.load(recoveredTake!,root: root)) != nil,"A recovered take opens for listening")
+    require(GuitarTake.recoverInterrupted(in: root) == 0,"Nothing is recovered twice")
+    // A normal save clears the in-progress details, so a finished take is never recovered over.
+    var finished = try cutOff(planned: 3,rawStart: 0.5,captured: 4); finished.interrupted = false; finished.alignmentMS = 40
+    try finished.save(in: root)
+    require(!FileManager.default.fileExists(atPath: finished.folder(in: root).appendingPathComponent(GuitarTake.partialName).path) && GuitarTake.recoverInterrupted(in: root) == 0,"Saving a take removes its in-progress details")
+    let kept = GuitarTake.load(in: root).first { $0.id == finished.id }
+    require(kept?.interrupted == false && kept?.alignmentMS == 40 && kept?.duration == 3,"A saved take keeps its own details")
+    for folder in [playedPart,neverStarted,finished].map({ $0.folder(in: root) }) { try FileManager.default.removeItem(at: folder) }
+    print("Take tests passed: chart pitches/timing, wrong notes, silence, latency correction, speed/pitch rendering, persistence, audio and MP4 exports, overwrite protection, failed and cancelled exports, failed saves and unreadable takes without data loss.; takes kept apart in the menu, over-long captures, unstarted takes discarded, and a recording cut off by GLoop closing recovered as an interrupted take")
 }

@@ -89,7 +89,7 @@ extension PlayerApp {
             : support.appendingPathComponent("Joined Sections", isDirectory: true)
         do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
         catch { showImportError(error, title: "Could not create joined clip"); return }
-        let name = String((plan.clips[0].song + " - " + plan.title).map { "/:\n\r".contains($0) ? "-" : $0 }.prefix(160))
+        let name = SectionJoinPlan.fileStem(song: plan.clips[0].song, title: plan.title)
         let destination = directory.appendingPathComponent("\(name) - \(UUID().uuidString.prefix(8)).mp4")
         let exporter = SectionJoinExporter(); joinExporter = exporter
         let progress = NSAlert(); progress.messageText = "Joining \(plan.clips.count) sections"

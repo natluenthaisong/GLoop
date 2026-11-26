@@ -53,6 +53,24 @@ extension ClipSettings {
         return copy
     }
 }
+extension SavedState {
+    /// A video was found at a new location. Its library entry, its settings and anything else that names
+    /// the old location follow it, so the section keeps its loop, speed, tempo and pitch.
+    mutating func relocate(from old: String, to new: String, duration: Double? = nil) {
+        guard old != new else { return }
+        for i in imports.indices {
+            if imports[i].path == old {
+                imports[i].path = new
+                if let duration, duration.isFinite, duration > 0 { imports[i].duration = duration }
+            }
+            if let sources = imports[i].joinedFrom { imports[i].joinedFrom = sources.map { $0 == old ? new : $0 } }
+        }
+        // The located section's own settings win over anything remembered for the new location.
+        if let moved = settings.removeValue(forKey: old) { settings[new] = moved }
+        if lastPath == old { lastPath = new }
+        hiddenPaths?.removeAll { $0 == new }
+    }
+}
 enum StateStore {
     static func load(_ url: URL) throws -> SavedState {
         var state = try JSONDecoder().decode(SavedState.self, from: Data(contentsOf: url))
@@ -86,7 +104,27 @@ enum StateStore {
         precondition(previous.volume == 55)
         try Data("broken".utf8).write(to: url)
         do { _ = try load(url); preconditionFailure("Corrupt settings accepted") } catch is DecodingError {}
-        print("PASS: setting normalization, persistence, readable backup and corruption detection")
+        // A located video keeps everything saved for its section, through a save and a reload.
+        var library = SavedState()
+        library.imports = [Clip(title: "1 · Intro",song: "Song",path: "/old/intro.mp4",duration: 10),Clip(title: "2 · Verse",song: "Song",path: "/old/verse.mp4",duration: 12),
+                           Clip(title: "1–2 · Joined sections",song: "Song",path: "/joined.mp4",duration: 22,joinedFrom: ["/old/intro.mp4","/old/verse.mp4"])]
+        library.settings["/old/intro.mp4"] = ClipSettings(speed: 0.6,a: 1,b: 4,bpm: 120,pitchSemitones: -1)
+        library.settings["/old/verse.mp4"] = ClipSettings(speed: 0.9)
+        library.settings["/new/intro.mp4"] = ClipSettings(speed: 1)
+        library.lastPath = "/old/intro.mp4"; library.hiddenPaths = ["/new/intro.mp4","/other.mp4"]
+        library.relocate(from: "/old/intro.mp4",to: "/new/intro.mp4",duration: 10.02)
+        try save(library,to: url)
+        let moved = try load(url)
+        precondition(moved.imports.map(\.path) == ["/new/intro.mp4","/old/verse.mp4","/joined.mp4"] && moved.imports[0].title == "1 · Intro" && moved.imports[0].duration == 10.02,"The library entry follows the video")
+        precondition(moved.settings["/old/intro.mp4"] == nil && moved.settings["/new/intro.mp4"]?.speed == 0.6 && moved.settings["/new/intro.mp4"]?.b == 4 && moved.settings["/new/intro.mp4"]?.bpm == 120 && moved.settings["/new/intro.mp4"]?.pitchShift == -1,"The section's settings follow the video")
+        precondition(moved.settings["/old/verse.mp4"]?.speed == 0.9 && moved.lastPath == "/new/intro.mp4" && moved.hiddenPaths == ["/other.mp4"] && moved.imports[2].joinedFrom == ["/new/intro.mp4","/old/verse.mp4"],"Other sections are untouched and references are updated")
+        var stats = PracticeStatsData()
+        stats.sessions = [PracticeSession(clip: library.imports[1],started: Date(),ended: Date()),PracticeSession(clip: Clip(title: "1 · Intro",song: "Song",path: "/old/intro.mp4",duration: 10),started: Date(),ended: Date())]
+        precondition(stats.relocate(from: "/old/intro.mp4",to: "/new/intro.mp4") == 1 && stats.sessions.map(\.clip.path) == ["/old/verse.mp4","/new/intro.mp4"],"Practice history stays with the located section")
+        var checks = GuidedPracticeData()
+        checks.checks = [PracticeCheckResult(target: PracticeTarget(clip: Clip(title: "1 · Intro",song: "Song",path: "/old/intro.mp4",duration: 10),a: 1,b: 4,speed: 0.6,pitch: 0),clean: [true,true,false,true,true])]
+        precondition(checks.relocate(from: "/old/intro.mp4",to: "/new/intro.mp4") == 1 && checks.checks[0].target.clip.path == "/new/intro.mp4" && checks.valid,"Five-take results stay with the located section")
+        print("PASS: setting normalization, persistence, readable backup, corruption detection, and a located video keeping its settings and history")
     }
 }
 struct LoopCounter {

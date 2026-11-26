@@ -79,18 +79,38 @@ final class VideoDownload {
         succeeded = true
         return media
     }
+    /// Containers macOS plays directly; anything else is offered for conversion to MP4.
+    static func isPlayable(_ url: URL) -> Bool { ["mp4", "mov", "m4v"].contains(url.pathExtension.lowercased()) }
+    /// Downloads and converted copies go here. Media the user opened stays where it is.
+    static var mediaRoot: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/GLoop", isDirectory: true) }
     /// A video downloaded earlier for the same ID is reused; download folders are named "<id>-<random>".
     static func existingDownload(videoID: String, root: URL) -> URL? {
-        guard videoID.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil,
+        guard videoID.range(of: #"^[A-Za-z0-9_-]{11}\z"#, options: .regularExpression) != nil,
               let folders = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else { return nil }
         for folder in folders.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where folder.lastPathComponent.hasPrefix(videoID + "-") {
+            // Practice.gloop is written only when a download has finished. Without it the folder holds what an
+            // interrupted download left: a video-only or half-merged MP4 that would be imported as the clip.
+            guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("Practice.gloop").path) else { continue }
             guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) else { continue }
-            if let media = files.first(where: { ["mp4", "mov", "m4v"].contains($0.pathExtension.lowercased()) && $0.lastPathComponent.contains("[" + videoID + "]") && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }) { return media }
+            if let media = files.first(where: { isPlayable($0) && $0.lastPathComponent.contains("[" + videoID + "]") && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }) { return media }
         }
         return nil
     }
     static func duration(_ url: URL) throws -> Double {
         try NativeAudio.duration(url)
+    }
+    static func reuseTest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("GLoop-download-test-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let interrupted = root.appendingPathComponent("abcdefghijk-00000000", isDirectory: true), finished = root.appendingPathComponent("abcdefghijk-11111111", isDirectory: true)
+        for folder in [interrupted, finished] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        try Data("video only".utf8).write(to: interrupted.appendingPathComponent("Song [abcdefghijk].f137.mp4"))
+        precondition(existingDownload(videoID: "abcdefghijk", root: root) == nil, "An interrupted download must not be reused as a finished video")
+        try Data("merged".utf8).write(to: finished.appendingPathComponent("Song [abcdefghijk].mp4"))
+        precondition(existingDownload(videoID: "abcdefghijk", root: root) == nil, "A folder without Practice.gloop is not a finished download")
+        try Data("{}".utf8).write(to: finished.appendingPathComponent("Practice.gloop"))
+        precondition(existingDownload(videoID: "abcdefghijk", root: root)?.lastPathComponent == "Song [abcdefghijk].mp4", "A finished download is reused")
+        precondition(existingDownload(videoID: "abcdefghijk\n", root: root) == nil)
     }
     func convert(_ source: URL, root: URL) throws -> URL {
         guard let ffmpeg = Self.executable("ffmpeg") else { throw HandoffError.message("Converting this format needs FFmpeg. Install it with brew install ffmpeg, or open a compatible MP4/MOV directly.") }

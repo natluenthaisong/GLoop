@@ -116,6 +116,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     var playWhenReady = false
     /// Shown instead of "Ready" once the next clip's audio loads, for example after a pasted link.
     var readyNotice: String?
+    /// What the status line says once both the audio and the video of a clip have loaded. The video often
+    /// becomes ready last; it must not replace a notice, or the reason buffered audio is unavailable, with "Ready".
+    var readyText = "Ready"
     lazy var updater = Updater(app: self)
     var uiSnapshotFolder: URL?
     var uiRecorder: Timer?
@@ -286,7 +289,23 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         else if let startupNotice { status.stringValue = startupNotice }
         scheduleAutomaticUpdateCheck()
     }
-    func setupEngine() { player.setVolume(smoke ? 0 : saved.volume) }
+    func setupEngine() {
+        player.setVolume(smoke ? 0 : saved.volume)
+        smooth.onOutputChange = { [weak self] in self?.audioOutputChanged() }
+    }
+    /// Unplugging headphones or choosing another output stops the audio engine and discards the queued loop.
+    /// Queue it again from where it was heard, and keep playing if it was playing.
+    func audioOutputChanged() {
+        guard smooth.ready, smooth.configured else { return }
+        let resume = smooth.wantsPlayback && !counter.finished && !pendingPause
+        configureSmooth(at: position(),playing: resume)
+        if resume && smooth.isPlaying { syncVideo(force: true); status.stringValue = "Audio output changed. Playing on the new output." }
+        else {
+            player.pause(true); metronome.stop()
+            if resume { status.stringValue = "Audio output changed. Press Space to continue." }
+        }
+        metronome.reset()
+    }
     func label(_ text: String, _ size: CGFloat = 13, _ weight: NSFont.Weight = .regular) -> NSTextField {
         let l = NSTextField(labelWithString: text); l.font = .systemFont(ofSize: size, weight: weight); l.textColor = GLoopTheme.text; return l
     }
@@ -379,6 +398,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         file.addItem(withTitle: "Close Window",action: #selector(NSWindow.performClose(_:)),keyEquivalent: "w")
         file.addItem(.separator())
         file.addItem(withTitle: "Show Video in Finder",action: #selector(revealVideo),keyEquivalent: "").target = self
+        file.addItem(withTitle: "Locate Missing Video…",action: #selector(locateSelectedVideo),keyEquivalent: "").target = self
         file.addItem(withTitle: "Remove from Library",action: #selector(removeFromLibrary),keyEquivalent: "").target = self
         let edit = NSMenu(); let ei = NSMenuItem(title: "Edit",action: nil,keyEquivalent: ""); ei.submenu = edit; menu.addItem(ei)
         for (title,sel,key) in [("Cut","cut:","x"),("Copy","copy:","c"),("Paste","paste:","v"),("Select All","selectAll:","a")] { edit.addItem(withTitle: title,action: Selector(sel),keyEquivalent: key) }
@@ -501,13 +521,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         }
         if isShowingLibrary { leaveLibrary() }
         if isShowingStart { leaveStart() }
-        importRequest = UUID(); playWhenReady = false; readyNotice = nil
+        importRequest = UUID(); playWhenReady = false; readyNotice = nil; readyText = "Ready"
         guard FileManager.default.fileExists(atPath: clip.path) else {
             if missingPaths.insert(clip.path).inserted { table.reloadData(); if let i = visible.firstIndex(of: clip) { table.selectRowIndexes(IndexSet(integer: i),byExtendingSelection: false) } }
-            status.stringValue = "“\(clip.title)” is not at its saved location. Put the file back, or open it again from its new location."; return
+            status.stringValue = "“\(clip.title)” is not at its saved location. Put the file back, or choose File → Locate Missing Video… to keep its settings and history."; return
         }
         if missingPaths.remove(clip.path) != nil { table.reloadData() }
-        if !["mp4", "mov", "m4v"].contains(URL(fileURLWithPath: clip.path).pathExtension.lowercased()) { offerConversion(URL(fileURLWithPath: clip.path)); return }
+        if !VideoDownload.isPlayable(URL(fileURLWithPath: clip.path)) { offerConversion(URL(fileURLWithPath: clip.path)); return }
         cancelPracticeCheck(message: "Check cancelled because the clip changed.")
         sampleStats(); persistStats(); stats.select(clip); cleanProgress.reset()
         waveform.clear("Loading waveform…"); waveWasPlaying = false
@@ -552,7 +572,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                     self.smooth.install(prepared)
                     self.configureSmooth(at: self.prefs.a,playing: false)
                     self.updateControls()
-                    self.status.stringValue = self.readyNotice ?? "Ready"; self.readyNotice = nil
+                    self.readyText = self.readyNotice ?? "Ready"; self.readyNotice = nil
+                    self.status.stringValue = self.readyText
                     self.player.setVolume(0)
                     self.mark("audioReady")
                     if self.playWhenReady { self.playWhenReady = false; self.togglePlay() }
@@ -560,7 +581,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                     if self.switchTiming && clip.path == self.clips.last?.path { self.marks.append(("switchToLastReady",(self.now-self.switchStarted)*1000)); self.finishMeasurement() }
                     if self.uiTest && ProcessInfo.processInfo.arguments.contains("--ui-test-play") { self.prefs.a = 0; self.prefs.b = nil; self.prefs.looping = true; self.prefs.target = 0; self.counter.reset(); self.updateControls(); self.togglePlay() }
                 case .failure(let error):
-                    self.status.stringValue = error.localizedDescription
+                    self.readyText = error.localizedDescription; self.status.stringValue = self.readyText
                     self.player.setVolume(self.playbackVolume)
                     self.updatePitchControls()
                     self.waveform.clear("Waveform unavailable for this video."); self.updateWaveform()
@@ -619,7 +640,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             player.setRate(Float(prefs.speed)); player.pause(true)
             if pendingStart > 0 { player.seek(pendingStart) }
             pendingPause = false; player.setVolume(playbackVolume)
-            if !audioBusy { status.stringValue = "Ready" }
+            if !audioBusy { status.stringValue = readyText }
         }
         if smoke && !smokeStarted && !pendingPause && smooth.ready { smokeStarted = true; prefs.pitchSemitones = smokePitch; prefs.a = 0.4; prefs.b = 1.2; prefs.speed = (smokeRamp || smokeRampOne) ? 0.9 : 0.75; prefs.autoIncrease = smokeRamp || smokeRampOne; prefs.speedStep = smokeRampOne ? 1 : 5; prefs.bpm = 120; prefs.metronomeEnabled = smokeRampOne; prefs.beatAnchor = nil; prefs.looping = true; prefs.target = smokeCleanReset ? 30 : smokeClean ? 7 : 5; prefs.cleanProgression = smokeClean || smokeCleanReset; cleanProgress.reset(); counter.reset(); updateControls(); seek(0.4); player.setRate(Float(prefs.speed)); player.pause(false); smokeRate = player.rate; smokeRates = [smokeRate]; smokeVout = player.hasVideo; configureSmooth(at: 0.4,playing: true); smokePitches = [smooth.pitchSemitones] }
         if pendingPause && now-loadingAt > 12 { status.stringValue = "Still opening this video. If macOS asks for access to its folder, choose Allow." }
@@ -718,6 +739,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             if smooth.isPlaying { smooth.pause(); player.pause(true); metronome.stop(); status.stringValue = "Paused" }
             else {
                 if counter.finished { advancePracticeSpeed(allowEveryLoop: false); counter.reset(); configureSmooth(at: prefs.a,playing: false) }
+                // Left on B (the play limit was reached, then the repeat count or Repeat changed): start at A
+                // like the unbuffered path below, instead of counting the one remaining frame as a play.
+                else if smooth.atPhraseEnd { configureSmooth(at: prefs.a,playing: false) }
                 pendingPause = false
                 do { try smooth.play(); syncVideo(force: true); status.stringValue = "Playing" }
                 catch { status.stringValue = "Audio could not start: " + error.localizedDescription }
@@ -874,7 +898,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                 song.selectItem(withTitle: "All songs"); search.stringValue = ""; filter(); load(existing)
                 readyNotice = "Already in the library. Drag across the waveform to select a loop."; return
             }
-            let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/GLoop", isDirectory: true)
+            let root = VideoDownload.mediaRoot
             if let media = VideoDownload.existingDownload(videoID: request.videoID, root: root) {
                 importPracticeVideo(media, request: request, notice: "Using the copy already in Movies/GLoop. Drag across the waveform to select a loop."); return
             }
@@ -908,7 +932,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             sheet.beginSheetModal(for: self.window) { [weak self] response in
                 if response == .alertFirstButtonReturn, let self, self.downloadRequest == token { job.cancel(); self.downloadRequest = UUID(); self.downloadJob = nil; self.downloadSheet = nil; self.status.stringValue = "Conversion cancelled." }
             }
-            let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/GLoop", isDirectory: true)
+            let root = VideoDownload.mediaRoot
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let result = Result { try job.convert(url, root: root) }
                 DispatchQueue.main.async { [weak self] in
@@ -965,7 +989,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                 self.status.stringValue = "Download cancelled."
             }
         }
-        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/GLoop", isDirectory: true)
+        let root = VideoDownload.mediaRoot
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { try job.run(request, root: root) { text in
                 DispatchQueue.main.async { if self?.downloadRequest == token { self?.downloadSheet?.informativeText = text } }
@@ -981,20 +1005,23 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         }
     }
     func importPracticeVideo(_ url: URL, request: PracticeHandoff, notice: String = "Downloaded. Drag across the waveform to select a loop.") {
-        if !["mp4", "mov", "m4v"].contains(url.pathExtension.lowercased()) { offerConversion(url, handoff: request); return }
+        if !VideoDownload.isPlayable(url) { offerConversion(url, handoff: request); return }
         status.stringValue = "Reading video…"
         let token = UUID(); downloadRequest = token
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { () -> (Double, ClipSettings) in
                 let duration = try VideoDownload.duration(url)
+                // Checked here for the error message; applied below to whatever settings the clip already has.
                 return (duration, try request.settings(duration: duration))
             }
             DispatchQueue.main.async {
                 guard let self, self.downloadRequest == token else { return }
                 switch result {
                 case .failure(let error): self.showImportError(error)
-                case .success(let (length, settings)):
+                case .success(let (length, requested)):
                     self.save()
+                    // A clip that is already known keeps its tempo, pitch and metronome settings.
+                    let settings = (try? request.settings(duration: length, keeping: self.saved.settings[url.path])) ?? requested
                     let clip = self.clips.first(where: { $0.path == url.path }) ?? Clip(title: request.title.isEmpty ? PracticeHandoff.title(forDownloaded: url) : request.title, song: "YouTube", path: url.path, duration: length)
                     if !self.clips.contains(where: { $0.path == url.path }) { self.clips.append(clip); self.saved.imports.append(clip) }
                     if self.selected?.path == clip.path { self.prefs = settings }
@@ -1011,7 +1038,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         if url.pathExtension.lowercased() == "gloop" { openHandoff(url); return }
         guard !url.hasDirectoryPath else { return }
         guard FileManager.default.isReadableFile(atPath: url.path) else { status.stringValue = "This file could not be read. Check its location and permissions."; return }
-        if !["mp4", "mov", "m4v"].contains(url.pathExtension.lowercased()) { offerConversion(url); return }
+        if !VideoDownload.isPlayable(url) { offerConversion(url); return }
         saved.hiddenPaths?.removeAll { $0 == url.path }
         if let c = clips.first(where: { $0.path == url.path }) { load(c); return }
         let token = UUID(); importRequest = token; status.stringValue = "Reading video…"
@@ -1075,6 +1102,73 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         guard !smoke && !uiTest && !measuring && !persistenceBlocked else { return }
         do { try StateStore.save(saved, to: stateURL) }
         catch { status.stringValue = "Could not save settings. Check free space and access to Application Support/GLoop." }
+    }
+    /// File → Locate Missing Video…: the section chosen in the sidebar, or the open one.
+    @objc func locateSelectedVideo() {
+        let row = table.selectedRow
+        guard let clip = (visible.indices.contains(row) ? visible[row] : nil) ?? selected else { status.stringValue = "Choose the section whose video is missing first."; return }
+        guard !FileManager.default.fileExists(atPath: clip.path) else { status.stringValue = "“\(clip.title)” is at its saved location."; return }
+        locateVideo(for: clip)
+    }
+    /// Ask where a missing video is now, then point its library entry there.
+    func locateVideo(for clip: Clip) {
+        guard window.attachedSheet == nil else { return }
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.movie]; panel.allowsOtherFileTypes = true; panel.canChooseDirectories = false
+        panel.message = "Choose the video for “\(clip.title)”. Its loop, speed, favorite and practice history stay with it."; panel.prompt = "Use This Video"
+        panel.beginSheetModal(for: window) { [weak self] answer in
+            panel.orderOut(nil)
+            if answer == .OK, let url = panel.url { DispatchQueue.main.async { self?.relocate(clip,to: url) } }
+        }
+    }
+    func relocate(_ clip: Clip, to url: URL) {
+        guard downloadJob == nil, takesWindow?.hasWork != true else { status.stringValue = "Finish the current import or recording first."; return }
+        guard url.isFileURL, !url.hasDirectoryPath, FileManager.default.isReadableFile(atPath: url.path) else { status.stringValue = "This file could not be read. Check its location and permissions."; return }
+        guard VideoDownload.isPlayable(url) else { status.stringValue = "Choose an MP4 or MOV. Other formats can be converted with File → Convert Video to MP4…"; return }
+        if let existing = clips.first(where: { $0.path == url.path }) {
+            if existing.path != clip.path { status.stringValue = "That video is already in the library as “\(existing.title)”. Choose the file that belongs to “\(clip.title)”." }
+            return
+        }
+        let token = UUID(); importRequest = token; status.stringValue = "Reading video…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try NativeAudio.duration(url) }
+            DispatchQueue.main.async {
+                guard let self, self.importRequest == token else { return }
+                switch result {
+                case .failure(let error): self.showImportError(error,title: "Could not use this video")
+                case .success(let length):
+                    // A different length usually means a different recording; saved loop times would not fit it.
+                    guard clip.duration > 0, abs(length-clip.duration) > 0.5 else { self.applyRelocation(clip,to: url,length: length); return }
+                    let alert = NSAlert(); alert.messageText = "This video has a different length"
+                    alert.informativeText = "“\(url.lastPathComponent)” is \(stamp(length)) long. “\(clip.title)” was \(stamp(clip.duration)). Use it for this section anyway?"
+                    alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Use This Video")
+                    alert.beginSheetModal(for: self.window) { [weak self] answer in
+                        if answer == .alertSecondButtonReturn { self?.applyRelocation(clip,to: url,length: length) } else { self?.status.stringValue = "The section was left unchanged." }
+                    }
+                }
+            }
+        }
+    }
+    func applyRelocation(_ clip: Clip, to url: URL, length: Double) {
+        let old = clip.path, new = url.path
+        guard clips.contains(where: { $0.path == old }), !clips.contains(where: { $0.path == new }) else { return }
+        save()
+        // Nothing may be saved under the old location again once the section has moved.
+        if selected?.path == old { selected?.path = new }
+        for i in clips.indices {
+            if clips[i].path == old { clips[i].path = new; clips[i].duration = length }
+            if let sources = clips[i].joinedFrom { clips[i].joinedFrom = sources.map { $0 == old ? new : $0 } }
+        }
+        saved.relocate(from: old,to: new,duration: length)
+        if libraryFavorites.remove(old) != nil { libraryFavorites.insert(new) }
+        libraryRecent = libraryRecent.map { $0 == old ? new : $0 }
+        if !uiTest && !smoke && !measuring { appDefaults.set(libraryFavorites.sorted(),forKey: "libraryFavorites"); appDefaults.set(libraryRecent,forKey: "libraryRecent") }
+        if stats.data.relocate(from: old,to: new) > 0 { stats.changed = true }
+        if stats.clip?.path == old { stats.clip?.path = new }
+        if guided.data.relocate(from: old,to: new) > 0 { guided.changed = true }
+        missingPaths.remove(old); persistStats(); save()
+        rebuildSongs(); filter(); if isShowingLibrary { libraryBrowser?.refreshLibrary() }; startView?.refresh()
+        guard let moved = clips.first(where: { $0.path == new }) else { return }
+        load(moved); readyNotice = "Video located. Its settings and practice history were kept."
     }
     @objc func revealVideo() { if let selected { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: selected.path)]) } }
     @objc func removeFromLibrary() {
@@ -1149,10 +1243,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             if let item, let action = item.action { NSApp.sendAction(action,to: item.target,from: item) }
         case "window" where parts.count >= 3: target.setContentSize(NSSize(width: Double(parts[1]) ?? 1440,height: Double(parts[2]) ?? 860)); target.center()
         case "appearance" where parts.count >= 2: applyAppearance(choice: ["system": 0,"dark": 1,"light": 2][parts[1]] ?? 1)
+        case "locate" where parts.count >= 2:
+            // Test only: what Locate Missing Video… does after the file is chosen in its panel.
+            let row = table.selectedRow
+            if let clip = (visible.indices.contains(row) ? visible[row] : nil) ?? startClip { relocate(clip,to: URL(fileURLWithPath: parts.dropFirst().joined(separator: " "))) }
         case "state":
             // Loop markers, speed and playback position, for aligning recordings with audio.
             var text = "a=\(prefs.a) b=\(prefs.b.map { String($0) } ?? "nil") speed=\(prefs.speed) playing=\(isPlaying) position=\(position()) now=\(now)\n"
-            text += "clip=\(selected?.title ?? "none") looping=\(prefs.looping) target=\(prefs.target) audioBusy=\(audioBusy) pendingPause=\(pendingPause) audioReady=\(smooth.ready) playWhenReady=\(playWhenReady) start=\(isShowingStart) library=\(isShowingLibrary)\nstatus=\(status.stringValue)\n"
+            text += "clips=\(clips.count) missing=\(missingPaths.count) file=\(selected.map { URL(fileURLWithPath: $0.path).lastPathComponent } ?? "none")\n"
+            text += "clip=\(selected?.title ?? "none") looping=\(prefs.looping) target=\(prefs.target) completed=\(counter.completed) finished=\(counter.finished) audioBusy=\(audioBusy) pendingPause=\(pendingPause) audioReady=\(smooth.ready) playWhenReady=\(playWhenReady) start=\(isShowingStart) library=\(isShowingLibrary)\nstatus=\(status.stringValue)\n"
             if let takes = takesWindow { text += "takePhase=\(takes.phase) takes=\(takes.takes.count)\ntakeState=\(takes.state.stringValue)\ntakeAnalysis=\(takes.analysis.stringValue.replacingOccurrences(of: "\n",with: " | "))\n" }
             text += "defaults=\(appDefaults === UserDefaults.standard ? "personal" : "isolated") support=\(support.path)\n"
             if let folder = uiSnapshotFolder { try? Data(text.utf8).write(to: folder.appendingPathComponent("state.txt")) }
@@ -1284,7 +1383,7 @@ if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "--join-test"), 
     }
     RunLoop.main.run()
 }
-if ProcessInfo.processInfo.arguments.contains("--self-test") { runCoreTests(); MarkerEdit.selfTest(); try cleanProgressionTests(); exit(0) }
+if ProcessInfo.processInfo.arguments.contains("--self-test") { runCoreTests(); MarkerEdit.selfTest(); SectionJoinPlan.nameTest(); try cleanProgressionTests(); exit(0) }
 let application = NSApplication.shared
 application.setActivationPolicy(.regular)
 let delegate = PlayerApp()

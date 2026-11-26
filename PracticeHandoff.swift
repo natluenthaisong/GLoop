@@ -31,7 +31,7 @@ struct PracticeHandoff: Codable {
               ["youtube.com", "www.youtube.com"].contains(c.host ?? ""), c.path == "/watch",
               c.user == nil, c.password == nil, c.port == nil,
               let ids = c.queryItems?.filter({ $0.name == "v" }), ids.count == 1,
-              let id = ids.first?.value, id.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil,
+              let id = ids.first?.value, id.range(of: #"^[A-Za-z0-9_-]{11}\z"#, options: .regularExpression) != nil,
               a.isFinite, a >= 0, a <= 86_400, speed.isFinite, (25...125).contains(speed),
               [0, 1, 5].contains(increment), title.count <= 500,
               !title.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
@@ -47,6 +47,16 @@ struct PracticeHandoff: Codable {
         return ClipSettings(speed: speed / 100, a: a, b: b.map { min($0, duration) }, looping: true,
                             target: 0, autoIncrease: increment > 0, speedStep: increment == 1 ? 1 : 5)
     }
+    /// The practice request applied to a clip that may already have settings. The request carries the loop,
+    /// speed and auto-speed step; tempo, pitch, metronome and beat alignment are the clip's own and stay.
+    func settings(duration: Double, keeping existing: ClipSettings?) throws -> ClipSettings {
+        let requested = try settings(duration: duration)
+        guard var merged = existing else { return requested }
+        merged.speed = requested.speed; merged.a = requested.a; merged.b = requested.b; merged.looping = requested.looping
+        merged.target = requested.target; merged.autoIncrease = requested.autoIncrease; merged.speedStep = requested.speedStep
+        if requested.autoIncrease == true { merged.cleanProgression = false }
+        return merged
+    }
     /// A pasted link in any common YouTube form becomes a whole-clip practice request.
     /// Only the video ID and an optional start time are kept; nothing else from the link is used.
     static func fromLink(_ text: String) throws -> PracticeHandoff {
@@ -61,7 +71,7 @@ struct PracticeHandoff: Codable {
             if c.path == "/watch" { id = c.queryItems?.first(where: { $0.name == "v" })?.value }
             else if parts.count == 2, ["shorts", "embed", "live", "v"].contains(parts[0]) { id = parts[1] }
         } else if host == "youtu.be", parts.count == 1 { id = parts[0] }
-        guard let id, id.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil else { throw invalid }
+        guard let id, id.range(of: #"^[A-Za-z0-9_-]{11}\z"#, options: .regularExpression) != nil else { throw invalid }
         let start = c.queryItems?.first(where: { ["t", "start"].contains($0.name) })?.value.map(offset) ?? 0
         return PracticeHandoff(version: 1, url: "https://www.youtube.com/watch?v=\(id)", title: "", a: start, b: nil, speed: 75, increment: 0)
     }
@@ -115,6 +125,19 @@ struct PracticeHandoff: Codable {
         }
         precondition(title(forDownloaded: URL(fileURLWithPath: "/tmp/My Song (Guitar Cover) [abcdefghijk].mp4")) == "My Song (Guitar Cover)")
         precondition(title(forDownloaded: URL(fileURLWithPath: "/tmp/plain.mp4")) == "plain")
-        print("PASS: portable handoff, URL allowlist, canonical link, settings, invalid input, duration checks, pasted links and offsets")
+        // A video ID followed by a line break is not a video ID.
+        for bad in ["https://youtu.be/abcdefghijk%0A", "https://www.youtube.com/watch?v=abcdefghijk%0A"] {
+            do { _ = try fromLink(bad); preconditionFailure("Link with a trailing line break accepted") } catch is HandoffError {}
+        }
+        // Importing a practice file for a clip that already has settings keeps what the file does not carry.
+        var existing = ClipSettings(speed: 0.5, a: 1, b: 2, looping: false, target: 30)
+        existing.bpm = 132; existing.bpmNote = "Manually set"; existing.pitchSemitones = -1; existing.metronomeEnabled = true; existing.beatAnchor = 3.25; existing.clickVolume = 0.6; existing.cleanProgression = true
+        let merged = try result.settings(duration: 20, keeping: existing)
+        precondition(merged.a == 10 && merged.b == 12 && merged.speed == 0.75 && merged.looping && merged.target == 0 && merged.increasePoints == 1 && merged.autoIncrease == true && merged.cleanProgression == false, "The practice file sets the loop, speed and step")
+        precondition(merged.bpm == 132 && merged.bpmNote == "Manually set" && merged.pitchShift == -1 && merged.metronomeEnabled == true && merged.beatAnchor == 3.25 && merged.clickVolume == 0.6, "Tempo, pitch and metronome settings of the clip are kept")
+        let fresh = try result.settings(duration: 20, keeping: nil)
+        precondition(fresh.a == prefs.a && fresh.b == prefs.b && fresh.bpm == nil)
+        try VideoDownload.reuseTest()
+        print("PASS: portable handoff, URL allowlist, canonical link, settings, invalid input, duration checks, pasted links and offsets, line-break IDs, settings kept on re-import, and unfinished downloads not reused")
     }
 }

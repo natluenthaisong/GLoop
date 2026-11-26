@@ -69,7 +69,7 @@ final class PracticeStartView: StudioStartSurface {
         if let clip {
             let settings = app.selected?.path == clip.path ? app.prefs : (app.saved.settings[clip.path] ?? ClipSettings()).normalized(duration: clip.duration)
             sectionTitle.stringValue = clip.song + "\n" + clip.title
-            sectionDetail.stringValue = available ? "\(practiceSpeed(settings.speed)) speed · \(settings.looping ? "Repeat on" : "Repeat off") · Phrase \(stamp(settings.a))–\(stamp(settings.b ?? clip.duration))" : "This video is no longer at its saved location. Choose another section or open the file again."
+            sectionDetail.stringValue = available ? "\(practiceSpeed(settings.speed)) speed · \(settings.looping ? "Repeat on" : "Repeat off") · Phrase \(stamp(settings.a))–\(stamp(settings.b ?? clip.duration))" : "This video is no longer at its saved location. Locate it to keep this section's settings and history, or choose another section."
             primary.title = available ? "Play this section" : "Locate video…"
             choose.title = "Choose another section…"
         } else {
@@ -124,7 +124,9 @@ extension PlayerApp {
         if selected == nil, let clip, FileManager.default.fileExists(atPath: clip.path) { load(clip) }
     }
     @objc func startSection() {
-        guard let clip = startClip, FileManager.default.fileExists(atPath: clip.path) else { openFile(); return }
+        guard let clip = startClip else { openFile(); return }
+        // "Locate video…": the section keeps its settings instead of being imported again as a new entry.
+        guard FileManager.default.fileExists(atPath: clip.path) else { locateVideo(for: clip); return }
         leaveStart()
         if selected?.path != clip.path {
             load(clip)

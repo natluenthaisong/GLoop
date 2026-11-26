@@ -8,6 +8,25 @@ struct SectionJoinError: LocalizedError {
 
 struct SectionJoinPlan {
     let clips: [Clip]
+    /// A file name for the joined clip, without its extension. The limit is 255 bytes for the whole name, and
+    /// Thai or Japanese titles use three bytes a character, so the cut is made in bytes at a character boundary.
+    static func fileStem(song: String, title: String, maxBytes: Int = 200) -> String {
+        var stem = "", bytes = 0
+        for character in song + " - " + title {
+            let safe = "/:\n\r".contains(character) ? "-" : character, size = String(safe).utf8.count
+            if bytes+size > maxBytes { break }
+            stem.append(safe); bytes += size
+        }
+        return stem
+    }
+    static func nameTest() {
+        precondition(fileStem(song: "Master of Puppets", title: "1–4 · Joined sections") == "Master of Puppets - 1–4 · Joined sections")
+        precondition(fileStem(song: "a/b:c", title: "d\ne") == "a-b-c - d-e")
+        let thai = fileStem(song: String(repeating: "เพลง", count: 40), title: String(repeating: "ท่อน", count: 40))
+        precondition(thai.utf8.count <= 200 && thai.utf8.count > 190 && ("\(thai) - 12345678.mp4").utf8.count <= 255, "A long Thai title must still fit in a file name")
+        precondition(String(decoding: Array(thai.utf8), as: UTF8.self) == thai && !thai.unicodeScalars.contains("\u{FFFD}"), "The cut must not split a character")
+        print("PASS: joined-clip file names stay within the file-system limit for multi-byte titles")
+    }
     var duration: Double { clips.reduce(0) { $0 + $1.duration } }
     var title: String {
         let first = String(clips.first!.title.prefix(while: { $0.isNumber }))

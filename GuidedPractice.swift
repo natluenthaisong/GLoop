@@ -61,6 +61,12 @@ struct GuidedPracticeData: Codable {
         return [first] + matching.suffix(3).filter { $0.id != first.id }
     }
     var valid: Bool { version == 1 && sessions.allSatisfy(\.valid) && checks.allSatisfy { $0.target.valid && $0.clean.count == 5 } }
+    /// Five-take results are compared by video location; they follow a video that was located again.
+    mutating func relocate(from old: String, to new: String) -> Int {
+        var count = 0
+        for i in checks.indices where checks[i].target.clip.path == old { checks[i].target.clip.path = new; count += 1 }
+        return count
+    }
 }
 final class GuidedPractice {
     static let stages = ["Warm up", "Focus on one phrase", "Connect sections", "Play the song"]

@@ -27,6 +27,14 @@ func runACPFixture() {
             precondition(!(blocks[0]["text"] as! String).contains("/Users/"))
             if ProcessInfo.processInfo.arguments.contains("--fixture-invalid") { FileHandle.standardOutput.write(Data("not ACP\n".utf8)); continue }
             if ProcessInfo.processInfo.arguments.contains("--fixture-slow") { continue }
+            if ProcessInfo.processInfo.arguments.contains("--fixture-stream") {
+                // A reply that takes longer than the timeout in total, but never goes quiet for that long.
+                for word in ["Still ","working ","on ","it."] {
+                    Thread.sleep(forTimeInterval: 0.2)
+                    send(["jsonrpc":"2.0","method":"session/update","params":["sessionId":"fixture-session","update":["sessionUpdate":"agent_message_chunk","content":["type":"text","text":word]]]])
+                }
+                Thread.sleep(forTimeInterval: 0.2); respond(message["id"]!,["stopReason":"end_turn"]); continue
+            }
             if ProcessInfo.processInfo.arguments.contains("--fixture-large") { FileHandle.standardOutput.write(Data(repeating:65,count:1_048_577)); continue }
             promptID = message["id"]
             send(["jsonrpc":"2.0","id":"permission","method":"session/request_permission","params":["sessionId":"fixture-session","toolCall":["toolCallId":"t","title":"Test permission refusal"],"options":[["optionId":"yes","kind":"allow_once","name":"Allow"],["optionId":"no","kind":"reject_once","name":"Reject"]]]])
@@ -90,6 +98,11 @@ func runACPTests() throws {
         }
         client.disconnect()
     }
+    _ = try awaitResult { client.connect(executable:binary,arguments:["--acp-test-agent","--fixture-stream"],completion:$0) }
+    client.requestTimeout = 0.5; output = ""
+    let streamed = try awaitResult { client.ask(prompt:prompt,audio:nil,completion:$0) }
+    precondition(streamed["stopReason"] as? String == "end_turn" && output == "Still working on it.","A reply that is still arriving must not be timed out")
+    client.requestTimeout = 120; client.disconnect()
     _ = try awaitResult { client.connect(executable:binary,arguments:["--acp-test-agent","--fixture-slow"],completion:$0) }
     var cancelled = false
     client.ask(prompt:prompt,audio:nil) { result in if case .failure = result { cancelled = true } }
@@ -97,7 +110,7 @@ func runACPTests() throws {
     client.cancel(); precondition(cancelled && !client.connected)
     RunLoop.current.run(until:Date().addingTimeInterval(0.4))
     precondition(stopStatus == ["Stopped. Reconnect to ask again."],"Normal cancellation must not become an agent error")
-    print("PASS ACP: stdio framing, initialize/session/prompt, streamed text, audio, tool refusal, malformed/oversized replies, timeout, version mismatch, cancellation and proposal validation")
+    print("PASS ACP: stdio framing, initialize/session/prompt, streamed text, audio, tool refusal, malformed/oversized replies, timeout, a slow reply that keeps arriving, version mismatch, cancellation and proposal validation")
     if let i = CommandLine.arguments.firstIndex(of:"--export-test-file"), i+1 < CommandLine.arguments.count {
         let source = URL(fileURLWithPath:CommandLine.arguments[i+1]), original = try Data(contentsOf:source)
         let destination = FileManager.default.temporaryDirectory.appendingPathComponent("GLoop-export-test-"+UUID().uuidString+".mp4")
