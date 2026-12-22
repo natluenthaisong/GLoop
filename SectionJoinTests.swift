@@ -11,7 +11,7 @@ import Foundation
         var mixed = clips; mixed[1].song = "Different"
         do { _ = try SectionJoinPlan(sections: mixed, first: 0, last: 1); preconditionFailure("Mixed songs accepted") } catch {}
         var joined = clips[0]; joined.joinedFrom = files
-        precondition(SectionJoinPlan.sections(in: clips + [joined], song: "Fixture") == clips)
+        precondition(SectionJoinPlan.joinableSongs(in: clips + [joined, mixed[1]]) == ["Fixture": clips])
         let legacy = Data(#"{"title":"Old clip","song":"Old song","path":"/clip.mp4","duration":1}"#.utf8)
         let oldClip = try JSONDecoder().decode(Clip.self, from: legacy)
         precondition(oldClip.joinedFrom == nil)

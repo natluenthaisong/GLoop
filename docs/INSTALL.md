@@ -1,23 +1,29 @@
-# Install GLoop 3.5.1
+# Install GLoop 3.11.2
 
-For Apple Silicon Macs (M1 or newer), macOS 13 or later. Tested on macOS 27.0.1;
-older target versions have not yet been checked on separate machines.
+For Apple Silicon Macs (M1 or newer), macOS 13 or later. This build was tested on macOS 27.2.1. Earlier versions still need separate testing.
 
 1. Open the downloaded disk image (`.dmg`) and drag `GLoop` into the Applications
    folder shown beside it, then eject the image. The ZIP download holds the same
    app; unzip it and drag `GLoop.app` into Applications.
-2. Open GLoop, click **Open video…**, and choose an MP4, M4V or MOV.
+2. Open GLoop, choose **Open a video…** on the start screen, then select an MP4, M4V or MOV.
 3. Drag across the waveform to select a phrase, choose a speed, then press Space.
-   Drag A/B to adjust the loop; **Zoom to loop** gives a closer view.
+   Drag A/B to adjust the loop. **Zoom to loop** gives a closer view.
    The A/B time fields remain available for precise or keyboard entry.
 
 Playback, buffered loops, BPM detection and the metronome run locally using
 macOS frameworks. No VLC installation, account or activation is needed.
 H.264/HEVC video with AAC audio is recommended.
 
+## Practice and recording
+
+Press **⌘2** to browse sections or **⌘K** to start a guided practice session.
+Press **⌘R** for Record & Compare. Choose your audio input and allow microphone
+access when prompted to record. Takes and practice history stay on your Mac.
+You can export a take to audio or MP4 without posting it online.
+
 ## Signing status
 
-GLoop 3.5.1 is Developer ID signed and notarized by Apple, with tickets stapled
+GLoop 3.11.2 is Developer ID signed and notarized by Apple, with tickets stapled
 to the app and to the disk image, so it opens normally after downloading. If macOS still warns, see
 [Apple's downloaded-app guidance](https://support.apple.com/en-us/102445). Do not
 disable system-wide security settings.

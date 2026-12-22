@@ -8,7 +8,7 @@ final class LibraryTable: NSTableView {
     }
 }
 
-final class LibraryBrowserView: StudioStartSurface, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+final class LibraryBrowserView: StudioSurface, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     unowned let app: PlayerApp
     let search = NSSearchField()
     let scope = NSSegmentedControl(labels: ["All sections","Favorites","Recently opened"],trackingMode: .selectOne,target: nil,action: nil)
@@ -19,15 +19,15 @@ final class LibraryBrowserView: StudioStartSurface, NSTableViewDataSource, NSTab
     let empty = NSTextField(wrappingLabelWithString: "")
     let selection = NSTextField(wrappingLabelWithString: "")
     let open = NSButton(title: "Open section",target: nil,action: nil)
-    var index = LibraryIndex([])
     var groups: [(name: String,count: Int)] = []
+    var totalMatches = 0
     var rows: [Clip] = []
     var selectedSong: String?
     var reloading = false
     var returnToStart = false
 
     init(app: PlayerApp) {
-        self.app = app; super.init(frame: .zero)
+        self.app = app; super.init(GLoopTheme.canvas)
         search.placeholderString = "Search songs and sections"; search.delegate = self
         search.setAccessibilityLabel("Search entire library")
         scope.selectedSegment = 0; scope.target = self; scope.action = #selector(scopeChanged)
@@ -73,15 +73,15 @@ final class LibraryBrowserView: StudioStartSurface, NSTableViewDataSource, NSTab
     }
     required init?(coder: NSCoder) { fatalError() }
     func refreshLibrary() {
-        index = LibraryIndex(app.clips)
-        summary.stringValue = "\(Set(app.clips.map(\.song)).count) songs & lessons · \(app.clips.count) sections"
+        summary.stringValue = "\(app.libraryIndex.songs.count) songs & lessons · \(app.clips.count) sections"
         refresh()
     }
     func refresh() {
         let previous = chosen?.path ?? app.selected?.path ?? app.saved.lastPath
-        let matches = index.results(query: search.stringValue,scope: scope.selectedSegment,favorites: app.libraryFavorites,recent: app.recentLibraryPaths)
-        let counts = Dictionary(grouping: matches,by: \.song)
-        groups = counts.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map { ($0,counts[$0]!.count) }
+        let matches = app.libraryIndex.results(query: search.stringValue,scope: scope.selectedSegment,favorites: app.libraryFavorites,recent: app.recentLibraryPaths)
+        let counts = matches.reduce(into: [String: Int]()) { $0[$1.song, default: 0] += 1 }
+        groups = counts.map { ($0.key, $0.value) }.sorted { $0.0.localizedStandardCompare($1.0) == .orderedAscending }
+        totalMatches = matches.count
         if let name = selectedSong, counts[name] == nil { selectedSong = nil }
         rows = matches.filter { selectedSong == nil || $0.song == selectedSong }
         reloading = true
@@ -117,10 +117,16 @@ final class LibraryBrowserView: StudioStartSurface, NSTableViewDataSource, NSTab
         return false
     }
     func numberOfRows(in tableView: NSTableView) -> Int { tableView === songs ? groups.count+1 : rows.count }
+    private func clipCell(in tableView: NSTableView) -> ClipCellView {
+        let identifier = NSUserInterfaceItemIdentifier("clip")
+        return tableView.makeView(withIdentifier: identifier,owner: nil) as? ClipCellView ?? {
+            let view = ClipCellView(frame: .zero); view.identifier = identifier; return view
+        }()
+    }
     func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
         if tableView === songs {
-            let cell = ClipCellView(frame: .zero)
-            let group = row == 0 ? ("All songs",groups.reduce(0) { $0+$1.count }) : (groups[row-1].name,groups[row-1].count)
+            let cell = clipCell(in: tableView)
+            let group = row == 0 ? ("All songs",totalMatches) : (groups[row-1].name,groups[row-1].count)
             let count = "\(group.1) \(group.1 == 1 ? "section" : "sections")"
             cell.name.stringValue = group.0; cell.name.toolTip = group.0; cell.detail.stringValue = count
             cell.setAccessibilityLabel("\(group.0), \(count)"); return cell
@@ -133,7 +139,7 @@ final class LibraryBrowserView: StudioStartSurface, NSTableViewDataSource, NSTab
             let label = "\(marked ? "Remove from" : "Add to") favorites: \(clip.title)"
             button.toolTip = label; button.setAccessibilityLabel(label); return button
         }
-        let cell = ClipCellView(frame: .zero); cell.configure(clip,missing: app.missingPaths.contains(clip.path)); return cell
+        let cell = clipCell(in: tableView); cell.configure(clip,missing: app.missingPaths.contains(clip.path)); return cell
     }
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !reloading else { return }
@@ -145,7 +151,7 @@ final class LibraryBrowserView: StudioStartSurface, NSTableViewDataSource, NSTab
         guard rows.indices.contains(sender.tag) else { return }
         let path = rows[sender.tag].path
         if app.libraryFavorites.contains(path) { app.libraryFavorites.remove(path) } else { app.libraryFavorites.insert(path) }
-        if !app.uiTest && !app.smoke && !app.measuring { appDefaults.set(app.libraryFavorites.sorted(),forKey: "libraryFavorites") }
+        if !app.isDiagnosticRun { appDefaults.set(app.libraryFavorites.sorted(),forKey: "libraryFavorites") }
         refresh()
     }
     @objc func openSelected() {
@@ -164,7 +170,7 @@ extension PlayerApp {
         return (libraryRecent + stats.data.sessions.sorted { $0.ended > $1.ended }.map { $0.clip.path }).filter { seen.insert($0).inserted }.prefix(50).map { $0 }
     }
     func rememberLibraryClip(_ path: String) {
-        guard !uiTest && !smoke && !measuring else { return }
+        guard !isDiagnosticRun else { return }
         libraryRecent.removeAll { $0 == path }; libraryRecent.insert(path,at: 0); libraryRecent = Array(libraryRecent.prefix(50))
         appDefaults.set(libraryRecent,forKey: "libraryRecent")
     }

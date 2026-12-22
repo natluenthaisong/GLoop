@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Accelerate
 
 struct ChartNote: Codable {
     var time: Double
@@ -154,42 +155,71 @@ struct TakeReport {
     }
 }
 
-/// A windowed radix-2 Fourier transform of one fixed size.
+/// A windowed real-to-complex Fourier transform of one fixed size, backed by Accelerate.
 final class TakeTransform {
     let size: Int
     let hann: [Float]
-    private let twiddle: [(Float,Float)]
-    private let reversed: [Int]
+    private let hannSquared: [Float]
+    private let forward: vDSP_DFT_Setup
+    private let inverse: vDSP_DFT_Setup
     init(size: Int) {
         self.size = size
         hann = (0..<size).map { Float(0.5-0.5*cos(2 * .pi*Double($0)/Double(size))) }
-        twiddle = (0..<size/2).map { (Float(cos(-2 * .pi*Double($0)/Double(size))),Float(sin(-2 * .pi*Double($0)/Double(size)))) }
-        let bits = Int(log2(Double(size)))
-        reversed = (0..<size).map { i in (0..<bits).reduce(0) { $0 | (((i >> $1) & 1) << (bits-1-$1)) } }
+        hannSquared = hann.map { $0*$0 }
+        forward = vDSP_DFT_zrop_CreateSetup(nil,vDSP_Length(size),.FORWARD)!
+        inverse = vDSP_DFT_zrop_CreateSetup(forward,vDSP_Length(size),.INVERSE)!
     }
-    func run(_ re: inout [Float], _ im: inout [Float]) {
-        for i in 0..<size where i<reversed[i] { re.swapAt(i,reversed[i]); im.swapAt(i,reversed[i]) }
-        var length = 2
-        while length<=size {
-            let step = size/length
-            for start in stride(from: 0,to: size,by: length) {
-                for k in 0..<length/2 {
-                    let (wr,wi) = twiddle[k*step], a = start+k, b = a+length/2
-                    let tr = re[b]*wr-im[b]*wi, ti = re[b]*wi+im[b]*wr
-                    re[b] = re[a]-tr; im[b] = im[a]-ti; re[a] += tr; im[a] += ti
+    deinit { vDSP_DFT_DestroySetup(inverse); vDSP_DFT_DestroySetup(forward) }
+    /// Runs `body` with bins 0...size/2 magnitudes for every frame spaced `hop` samples apart.
+    /// Scratch storage is local to each call so shared instances stay thread-safe.
+    func forEachMagnitude(_ x: [Float], hop: Int, _ body: (UnsafePointer<Float>) -> Void) {
+        guard x.count>=size else { return }
+        let half = size/2
+        var windowed = [Float](repeating: 0,count: size)
+        var inRe = [Float](repeating: 0,count: half), inIm = [Float](repeating: 0,count: half)
+        var outRe = [Float](repeating: 0,count: half), outIm = [Float](repeating: 0,count: half)
+        var mags = [Float](repeating: 0,count: half+1)
+        var halfScale: Float = 0.5
+        x.withUnsafeBufferPointer { xBuf in
+            guard let xBase = xBuf.baseAddress else { return }
+            for start in stride(from: 0,through: x.count-size,by: hop) {
+                vDSP_vmul(xBase+start,1,hann,1,&windowed,1,vDSP_Length(size))
+                windowed.withUnsafeBytes { raw in
+                    let complex = raw.bindMemory(to: DSPComplex.self)
+                    inRe.withUnsafeMutableBufferPointer { rBuf in
+                        inIm.withUnsafeMutableBufferPointer { iBuf in
+                            var split = DSPSplitComplex(realp: rBuf.baseAddress!,imagp: iBuf.baseAddress!)
+                            vDSP_ctoz(complex.baseAddress!,2,&split,1,vDSP_Length(half))
+                        }
+                    }
                 }
+                vDSP_DFT_Execute(forward,inRe,inIm,&outRe,&outIm)
+                // vDSP real-to-complex DFT packs DC in outRe[0], Nyquist in outIm[0], and doubles all bins.
+                mags[0] = abs(outRe[0])*0.5
+                mags[half] = abs(outIm[0])*0.5
+                outRe.withUnsafeMutableBufferPointer { rBuf in
+                    outIm.withUnsafeMutableBufferPointer { iBuf in
+                        var split = DSPSplitComplex(realp: rBuf.baseAddress!+1,imagp: iBuf.baseAddress!+1)
+                        mags.withUnsafeMutableBufferPointer { mBuf in
+                            vDSP_zvabs(&split,1,mBuf.baseAddress!+1,1,vDSP_Length(half-1))
+                            vDSP_vsmul(mBuf.baseAddress!+1,1,&halfScale,mBuf.baseAddress!+1,1,vDSP_Length(half-1))
+                        }
+                    }
+                }
+                mags.withUnsafeBufferPointer { body($0.baseAddress!) }
             }
-            length *= 2
         }
     }
     /// Magnitudes of bins 0...size/2 for frames spaced `hop` samples apart.
     func magnitudes(_ x: [Float], hop: Int) -> [[Float]] {
         guard x.count>=size else { return [] }
-        return stride(from: 0,through: x.count-size,by: hop).map { start in
-            var re = (0..<size).map { x[start+$0]*hann[$0] }, im = [Float](repeating: 0,count: size)
-            run(&re,&im)
-            return (0...size/2).map { sqrt(re[$0]*re[$0]+im[$0]*im[$0]) }
+        let bins = size/2+1
+        var result: [[Float]] = []
+        result.reserveCapacity((x.count-size)/hop+1)
+        forEachMagnitude(x,hop: hop) { ptr in
+            result.append(Array(UnsafeBufferPointer(start: ptr,count: bins)))
         }
+        return result
     }
     /// The steady spectrum of a stretch with nobody playing. Nil when it is too short or not steady,
     /// for example because the player had already started.
@@ -207,20 +237,58 @@ final class TakeTransform {
     func removing(_ background: [Float], from x: [Float]) -> [Float] {
         let hop = size/4
         guard x.count>=size else { return x }
+        let half = size/2
         var out = [Float](repeating: 0,count: x.count), weight = [Float](repeating: 0,count: x.count)
-        for start in stride(from: 0,through: x.count-size,by: hop) {
-            var re = (0..<size).map { x[start+$0]*hann[$0] }, im = [Float](repeating: 0,count: size)
-            run(&re,&im)
-            for bin in 0...size/2 {
-                let magnitude = sqrt(re[bin]*re[bin]+im[bin]*im[bin])
-                let keep = magnitude>0 ? max(0,magnitude-2*background[bin])/magnitude : 0
-                re[bin] *= keep; im[bin] *= keep
-                if bin>0 && bin<size/2 { re[size-bin] *= keep; im[size-bin] *= keep }
+        var windowed = [Float](repeating: 0,count: size), synth = [Float](repeating: 0,count: size)
+        var inRe = [Float](repeating: 0,count: half), inIm = [Float](repeating: 0,count: half)
+        var outRe = [Float](repeating: 0,count: half), outIm = [Float](repeating: 0,count: half)
+        // Forward + inverse vDSP_DFT_zrop scales by 2 * size; fold it into the synthesis window.
+        let scale = 1.0/Float(2*size)
+        let synthWindow = hann.map { $0*scale }
+        // In zrop coordinates bins are scaled by 2, so subtracting 2 * background[bin] corresponds to 4 * background[bin].
+        let threshold = background.map { 4*$0 }
+        x.withUnsafeBufferPointer { xBuf in
+            guard let xBase = xBuf.baseAddress else { return }
+            out.withUnsafeMutableBufferPointer { outBuf in
+                weight.withUnsafeMutableBufferPointer { wBuf in
+                    let outBase = outBuf.baseAddress!, wBase = wBuf.baseAddress!
+                    for start in stride(from: 0,through: x.count-size,by: hop) {
+                        vDSP_vmul(xBase+start,1,hann,1,&windowed,1,vDSP_Length(size))
+                        windowed.withUnsafeBytes { raw in
+                            let complex = raw.bindMemory(to: DSPComplex.self)
+                            inRe.withUnsafeMutableBufferPointer { rBuf in
+                                inIm.withUnsafeMutableBufferPointer { iBuf in
+                                    var split = DSPSplitComplex(realp: rBuf.baseAddress!,imagp: iBuf.baseAddress!)
+                                    vDSP_ctoz(complex.baseAddress!,2,&split,1,vDSP_Length(half))
+                                }
+                            }
+                        }
+                        vDSP_DFT_Execute(forward,inRe,inIm,&outRe,&outIm)
+                        let dc = abs(outRe[0])
+                        outRe[0] *= dc>0 ? max(0,dc-threshold[0])/dc : 0
+                        let nyq = abs(outIm[0])
+                        outIm[0] *= nyq>0 ? max(0,nyq-threshold[half])/nyq : 0
+                        for bin in 1..<half {
+                            let re = outRe[bin], im = outIm[bin]
+                            let mag = sqrt(re*re+im*im)
+                            let keep = mag>0 ? max(0,mag-threshold[bin])/mag : 0
+                            outRe[bin] = re*keep; outIm[bin] = im*keep
+                        }
+                        vDSP_DFT_Execute(inverse,outRe,outIm,&inRe,&inIm)
+                        synth.withUnsafeMutableBytes { raw in
+                            let complex = raw.bindMemory(to: DSPComplex.self)
+                            inRe.withUnsafeMutableBufferPointer { rBuf in
+                                inIm.withUnsafeMutableBufferPointer { iBuf in
+                                    var split = DSPSplitComplex(realp: rBuf.baseAddress!,imagp: iBuf.baseAddress!)
+                                    vDSP_ztoc(&split,1,complex.baseAddress!,2,vDSP_Length(half))
+                                }
+                            }
+                        }
+                        vDSP_vma(synth,1,synthWindow,1,outBase+start,1,outBase+start,1,vDSP_Length(size))
+                        vDSP_vadd(wBase+start,1,hannSquared,1,wBase+start,1,vDSP_Length(size))
+                    }
+                }
             }
-            // The inverse transform is the forward transform of the conjugate, scaled.
-            for i in 0..<size { im[i] = -im[i] }
-            run(&re,&im)
-            for i in 0..<size { out[start+i] += re[i]/Float(size)*hann[i]; weight[start+i] += hann[i]*hann[i] }
         }
         for i in 0..<x.count { out[i] = weight[i]>0.05 ? out[i]/weight[i] : 0 }
         return out
@@ -257,37 +325,65 @@ enum TakeDSP {
     /// A re-picked ringing string barely changes overall loudness, but its bands jump together.
     /// `background` is the steady short-frame spectrum to ignore, when one was measured.
     static func attacks(_ x: [Float], background: [Float]? = nil) -> [Attack] {
-        let frames = short.magnitudes(x,hop: hop)
-        guard frames.count>16 else { return [] }
-        let energy = frames.map { frame in bands.map { band in band.reduce(Float(0)) { sum,bin in
-            let value = max(0,frame[bin]-2*(background?[bin] ?? 0))
-            return sum+value*value
-        } } }
+        guard x.count>=short.size else { return [] }
+        let bandCount = bands.count
+        let frameCount = (x.count-short.size)/hop+1
+        guard frameCount>16 else { return [] }
+        let bg2 = background.map { $0.map { 2*$0 } }
+        var energy = [Float](); energy.reserveCapacity(frameCount*bandCount)
+        var total = [Double](); total.reserveCapacity(frameCount)
+        var loudest: Float = 0
+        short.forEachMagnitude(x,hop: hop) { frame in
+            var frameSum: Float = 0
+            for band in bands {
+                var sum: Float = 0
+                if let bg2 {
+                    for bin in band {
+                        let value = frame[bin]-bg2[bin]
+                        if value > 0 { sum += value*value }
+                    }
+                } else {
+                    for bin in band {
+                        let value = frame[bin]
+                        sum += value*value
+                    }
+                }
+                energy.append(sum); frameSum += sum
+            }
+            if frameSum > loudest { loudest = frameSum }
+            total.append(Double(frameSum))
+        }
         // Changes more than 40 dB below the loudest moment are leakage and rounding, not playing.
-        let loudest = energy.map { $0.reduce(0,+) }.max()!, bins = Float(bands.last!.upperBound-bands.first!.lowerBound)
+        let bins = Float(bands.last!.upperBound-bands.first!.lowerBound)
         let floors = bands.indices.map { band -> Float in
             let steady = background.map { noise in bands[band].reduce(Float(0)) { $0+noise[$1]*noise[$1] } } ?? 0
             return max(loudest*1e-4*Float(bands[band].count)/bins,steady*0.05,1e-10)
         }
         let lag = 3
-        var rise = [Double](repeating: 0,count: frames.count)
-        for t in lag..<frames.count {
+        var rise = [Double](repeating: 0,count: frameCount)
+        for t in lag..<frameCount {
             var sum = 0.0
-            for band in bands.indices { sum += max(0,Double(log((energy[t][band]+floors[band])/(energy[t-lag][band]+floors[band])))) }
+            let cur = t*bandCount, prev = (t-lag)*bandCount
+            for band in 0..<bandCount {
+                let a = energy[cur+band]+floors[band], b = energy[prev+band]+floors[band]
+                if a > b { sum += Double(log(a/b)) }
+            }
             rise[t] = sum
         }
-        let minimum = 0.25*Double(bands.count), total = energy.map { Double($0.reduce(0,+)) }
+        let minimum = 0.25*Double(bandCount)
         func mean(_ range: ClosedRange<Int>) -> Double {
-            let lower = min(frames.count-1,max(0,range.lowerBound)), upper = min(frames.count-1,max(lower,range.upperBound))
-            return total[lower...upper].reduce(0,+)/Double(upper-lower+1)
+            let lower = min(frameCount-1,max(0,range.lowerBound)), upper = min(frameCount-1,max(lower,range.upperBound))
+            var sum = 0.0
+            for i in lower...upper { sum += total[i] }
+            return sum/Double(upper-lower+1)
         }
         var found: [Attack] = []
-        for t in lag..<frames.count-1 {
-            let near = max(lag,t-4)...min(frames.count-1,t+4)
+        for t in lag..<frameCount-1 {
+            let near = max(lag,t-4)...min(frameCount-1,t+4)
             guard rise[t]>=minimum, rise[t]>=rise[near].max()! else { continue }
             // A pick leaves the string sounding. The click of a note being damped does not.
             guard mean(t+6...t+14)>=0.5*mean(t-8...t-lag) else { continue }
-            let around = Array(rise[max(lag,t-100)...min(frames.count-1,t+100)])
+            let around = Array(rise[max(lag,t-100)...min(frameCount-1,t+100)])
             let median = TakeReport.median(around), deviation = TakeReport.median(around.map { abs($0-median) })*1.4826
             guard rise[t]>=median+4*deviation else { continue }
             // The rise peaks when the attack sits about a third of the way into the newest frame.
@@ -355,10 +451,14 @@ enum TakeAnalysis {
         guard samples.count>=512 else { return nil }
         let count = samples.count/2, lo = max(2,Int(rate/1100)), hi = min(count-1,Int(rate/65))
         var difference = [Double](repeating: 1,count: hi+1), sum = 0.0
-        for lag in 1...hi {
-            var d = 0.0
-            for i in 0..<count { let delta = Double(samples[i]-samples[i+lag]); d += delta*delta }
-            sum += d; difference[lag] = sum>1e-12 ? d*Double(lag)/sum : 1
+        samples.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return }
+            for lag in 1...hi {
+                var distance: Float = 0
+                vDSP_distancesq(base,1,base+lag,1,&distance,vDSP_Length(count))
+                let d = Double(distance)
+                sum += d; difference[lag] = sum>1e-12 ? d*Double(lag)/sum : 1
+            }
         }
         // Take the shortest period that explains the frame about as well as the best one.
         // The first dip alone lands on a harmonic when that harmonic is louder than the fundamental.
@@ -373,7 +473,13 @@ enum TakeAnalysis {
     static func analyze(_ pcm: AVAudioPCMBuffer, noise: AVAudioPCMBuffer? = nil, reference: AVAudioPCMBuffer, take: GuitarTake) -> TakeReport {
         var report = TakeReport(); report.speed = take.speed
         var peak: Float = 0
-        for c in 0..<2 { for i in 0..<Int(pcm.frameLength) { peak = max(peak,abs(pcm.floatChannelData![c][i])) } }
+        if let channels = pcm.floatChannelData, pcm.frameLength > 0 {
+            for c in 0..<min(2,Int(pcm.format.channelCount)) {
+                var channelPeak: Float = 0
+                vDSP_maxmgv(channels[c],1,&channelPeak,vDSP_Length(pcm.frameLength))
+                peak = max(peak,channelPeak)
+            }
+        }
         report.peakDB = peak>0 ? 20*log10(Double(peak)) : -120; report.clipped = peak>=0.999
 
         let raw = TakeDSP.signal(pcm), before = noise.map(TakeDSP.signal) ?? []

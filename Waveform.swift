@@ -1,6 +1,4 @@
 import AppKit
-import AVFoundation
-import Accelerate
 
 final class WaveformView: NSView {
     var onBegin: (() -> Void)?
@@ -24,7 +22,7 @@ final class WaveformView: NSView {
     private var original = (0.0,0.0)
     private var moved = false
     var isInteracting: Bool { drag != nil }
-    var available: Bool { envelope != nil && scale.duration >= 0.16 }
+    var available: Bool { envelope != nil && scale.duration >= MarkerEdit.minimum }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override init(frame: NSRect) {
@@ -137,8 +135,8 @@ final class WaveformView: NSView {
         guard moved || abs(point.x-downPoint.x) >= 3 else { return }
         moved = true
         switch drag {
-        case .start: loopA = max(0,min(loopB-0.16,time))
-        case .end: loopB = min(scale.duration,max(loopA+0.16,time))
+        case .start: loopA = max(0,min(loopB-MarkerEdit.minimum,time))
+        case .end: loopB = min(scale.duration,max(loopA+MarkerEdit.minimum,time))
         case .selection:
             guard let selection = WaveformScale.selection(downTime,time,duration: scale.duration) else { return }
             loopA = selection.0; loopB = selection.1
@@ -175,8 +173,8 @@ extension PlayerApp {
         waveform.onPreview = { [weak self] a,b in self?.aField.stringValue = stamp(a,precise: true); self?.bField.stringValue = stamp(b,precise: true) }
         waveform.onSelect = { [weak self] a,b in
             guard let self else { return }
-            self.prefs.a = a; self.prefs.b = b; self.prefs.looping = true
-            self.markersChanged(); self.finishWaveformGesture()
+            self.applyLoop(a: a, b: b, repeating: true)
+            self.finishWaveformGesture()
         }
         waveform.onSeek = { [weak self] time in
             guard let self else { return }

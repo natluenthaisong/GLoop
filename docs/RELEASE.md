@@ -1,10 +1,16 @@
-# GLoop 3.5.1 release
+# GLoop 3.11.2 release
 
 Scope: a standalone Mac guitar-practice player with reliable local playback,
 A/B loops, pitch-preserving speed control, +1%/+5% progression, BPM detection,
 and a synchronized metronome. No payment integration, account or activation.
 
 ## Changes
+
+Since 3.5.1, GLoop has gained a searchable library browser, section joining,
+guided practice, five-take checks, clean-play progression, Record & Compare
+and experimental single-note trainers. Version 3.11.2 keeps 150 ms loops
+across restarts, resets clean-play credit when markers change and formats
+timestamps correctly at minute boundaries.
 
 3.5.1 adds in-app updates from GitHub releases (stable, notarized releases only, verified by checksum, signature, team and notarization before an in-place swap), moves clips bundled by `--library` builds into the saved library so updates keep them, and ships the first notarized build, as a drag-to-Applications disk image for first installs and a ZIP for in-app updates. See [Updates](../README.md#updates).
 
@@ -32,7 +38,7 @@ and a synchronized metronome. No payment integration, account or activation.
 
 ACP and trim export are tested with an offline protocol peer and synthetic media. A real authenticated model provider has not been tested; musical accuracy and agent-specific behavior need that separate validation.
 
-The candidate was checked on Apple Silicon, macOS 27.0.1. The deployment target
+The 3.11.2 build was checked on Apple Silicon, macOS 27.2.1. The deployment target
 is macOS 13; that minimum and other Macs still need separate-machine validation.
 
 Automated checks cover loop counts and speed increments, legacy settings,
@@ -67,9 +73,9 @@ Do not pass `--library` for distribution. The candidate ZIP name contains
 permissions, code signature, extracted signature, system-only linked libraries,
 and private-path/credential patterns. It produces a SHA-256 checksum.
 
-## GitHub preview
+## Historical previews
 
-The signed candidate is published as the **v3.5.0-rc.1 pre-release** (3.4.0 was **v3.4.0-rc.1**), with its
+The earlier signed candidate was published as the **v3.5.0-rc.1 pre-release** (3.4.0 was **v3.4.0-rc.1**), with its
 notarization status and AI-provider testing limits stated in the release notes.
 It does not replace the previous stable release. The source and download packages
 exclude local media, settings, history, credentials and agent configuration.

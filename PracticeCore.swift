@@ -12,7 +12,9 @@ struct ClipSettings: Codable {
     var a: Double = 0
     var b: Double? = nil
     var looping: Bool = true
-    var target: Int = 30
+    static let repeatTargets = [0, 5, 10, 30, 50]
+    static let defaultTarget = 30
+    var target: Int = ClipSettings.defaultTarget
     var autoIncrease: Bool? = nil
     var speedStep: Int? = nil
     var cleanProgression: Bool? = nil
@@ -39,13 +41,14 @@ extension ClipSettings {
         copy.pitchSemitones = pitchSemitones.map { min(12,max(-12,$0)) }
         copy.speed = speed.isFinite ? min(1.25, max(0.25, speed)) : 0.75
         copy.a = a.isFinite ? min(86400, max(0, a)) : 0
-        if let b, !b.isFinite || b <= copy.a + 0.15 || b > 86400 { copy.b = nil }
-        if duration > 0 {
-            if copy.a >= max(0, duration - 0.15) { copy.a = 0 }
-            if let b = copy.b { copy.b = min(duration, b); if copy.b! <= copy.a + 0.15 { copy.b = nil } }
+        let limit = duration.isFinite && duration > 0 ? min(duration, 86400) : 86400
+        if !MarkerEdit.valid(start: copy.a, end: limit) { copy.a = 0 }
+        if let b {
+            let end = min(b, limit)
+            copy.b = b.isFinite && b <= 86400 && MarkerEdit.valid(start: copy.a, end: end) ? end : nil
         }
         if copy.cleanProgression == true { copy.autoIncrease = false }
-        copy.target = [0,5,10,30,50].contains(target) ? target : 30
+        copy.target = Self.repeatTargets.contains(target) ? target : Self.defaultTarget
         copy.speedStep = speedStep == 1 ? 1 : 5
         if let bpm, !bpm.isFinite || !(20...400).contains(bpm) { copy.bpm = nil; copy.metronomeEnabled = false }
         if let clickVolume { copy.clickVolume = clickVolume.isFinite ? min(1, max(0, clickVolume)) : 0.3 }
@@ -53,18 +56,23 @@ extension ClipSettings {
         return copy
     }
 }
+extension Array where Element == Clip {
+    mutating func relocate(from old: String, to new: String, duration: Double?) {
+        for i in indices {
+            if self[i].path == old {
+                self[i].path = new
+                if let duration, duration.isFinite, duration > 0 { self[i].duration = duration }
+            }
+            if let sources = self[i].joinedFrom { self[i].joinedFrom = sources.map { $0 == old ? new : $0 } }
+        }
+    }
+}
 extension SavedState {
     /// A video was found at a new location. Its library entry, its settings and anything else that names
     /// the old location follow it, so the section keeps its loop, speed, tempo and pitch.
     mutating func relocate(from old: String, to new: String, duration: Double? = nil) {
         guard old != new else { return }
-        for i in imports.indices {
-            if imports[i].path == old {
-                imports[i].path = new
-                if let duration, duration.isFinite, duration > 0 { imports[i].duration = duration }
-            }
-            if let sources = imports[i].joinedFrom { imports[i].joinedFrom = sources.map { $0 == old ? new : $0 } }
-        }
+        imports.relocate(from: old, to: new, duration: duration)
         // The located section's own settings win over anything remembered for the new location.
         if let moved = settings.removeValue(forKey: old) { settings[new] = moved }
         if lastPath == old { lastPath = new }
@@ -140,7 +148,12 @@ struct LoopCounter {
 }
 func stamp(_ seconds: Double, precise: Bool = false) -> String {
     let t = max(0, seconds.isFinite ? seconds : 0)
-    return precise ? String(format: "%d:%06.3f", Int(t)/60, t.truncatingRemainder(dividingBy: 60)) : String(format: "%d:%02d", Int(t)/60, Int(t)%60)
+    // Round before splitting minutes and seconds so 59.9998 displays as 1:00.000.
+    if precise {
+        let ms = Int((t * 1000).rounded())
+        return String(format: "%d:%02d.%03d", ms / 60000, (ms / 1000) % 60, ms % 1000)
+    }
+    return String(format: "%d:%02d", Int(t) / 60, Int(t) % 60)
 }
 func parseStamp(_ value: String) -> Double? {
     let bits = value.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", omittingEmptySubsequences: false)
@@ -150,7 +163,7 @@ func parseStamp(_ value: String) -> Double? {
         guard let n = Double(bit), n.isFinite, n >= 0, (i == 0 || n < 60) else { return nil }
         total = total * 60 + n
     }
-    return total
+    return total.isFinite ? total : nil
 }
 func runCoreTests() {
     var c = LoopCounter()
@@ -196,18 +209,38 @@ enum MarkerEdit: Equatable {
     case unchanged
     /// A nil `b` still means the end of the clip.
     case changed(a: Double, b: Double?)
+    static let minimum = 0.15
+    static func valid(start: Double, end: Double) -> Bool {
+        // Allow floating point subtraction error when the span is exactly 150 ms.
+        start.isFinite && end.isFinite && start >= 0 && end - start >= minimum - 1e-10
+    }
+
     static func read(a aText: String, b bText: String, a: Double, b: Double?, duration: Double) -> MarkerEdit {
-        guard let newA = parseStamp(aText), let newB = parseStamp(bText), newA >= 0, newB > newA+0.15, newB <= duration+0.02 else { return .invalid }
-        // The fields show milliseconds; anything closer than half of one is the same display.
-        // Each field is judged alone, so editing A never replaces an untouched B with its rounded text.
-        let sameA = abs(newA-a) <= 0.00051, sameB = abs(newB-(b ?? duration)) <= 0.00051
-        if sameA && sameB { return .unchanged }
-        return .changed(a: sameA ? a : newA,b: sameB ? b : min(newB,duration))
+        guard let newA = parseStamp(aText), let newB = parseStamp(bText), newB <= duration + 0.02 else { return .invalid }
+        // Keep sub-millisecond precision on untouched fields, including an implicit clip end.
+        let start = abs(newA - a) <= 0.00051 ? a : newA
+        let end = abs(newB - (b ?? duration)) <= 0.00051 ? b : min(newB, duration)
+        if start == a && end == b { return .unchanged }
+        guard valid(start: start, end: end ?? duration) else { return .invalid }
+        return .changed(a: start, b: end)
+    }
+
+    static func nudged(_ time: Double, by delta: Double, duration: Double) -> Double {
+        min(duration, max(0, ((time + delta) * 1000).rounded() / 1000))
     }
     static func selfTest() {
         func shown(_ value: Double) -> String { stamp(value,precise: true) }
         func precondition(_ condition: Bool, _ message: String) { if !condition { fputs("FAIL: \(message)\n",stderr); exit(1) } }
         // A whole clip whose length is not a round millisecond, as decoded audio rarely is.
+        precondition(shown(59.9998) == "1:00.000" && parseStamp(shown(3599.9998)) == 3600, "Rounding into the next minute must yield a readable time")
+        precondition(parseStamp("1e308:01") == nil, "Time arithmetic must not overflow")
+        precondition(read(a: "1", b: "1.150", a: 0, b: nil, duration: 2) == .changed(a: 1, b: 1.15), "Exactly 150 ms is valid")
+        precondition(read(a: "1", b: "1.151", a: 0, b: nil, duration: 1.14) == .invalid, "Clamping B must not produce a short loop")
+        precondition(nudged(1.1, by: 0.05, duration: 1.1498) == 1.1498, "An arrow key cannot move B past the exact clip end")
+        let short = ClipSettings(a: 1, b: 1.15)
+        precondition(short.normalized().normalized(duration: 1.15).a == 1 && short.normalized(duration: 1.15).b == 1.15, "Minimum-length loops survive normalization")
+        precondition(ClipSettings(a: 1, b: 1.149).normalized().b == nil, "Shorter loops are rejected")
+        precondition(ClipSettings.repeatTargets.allSatisfy { ClipSettings(target: $0).normalized().target == $0 }, "All menu targets must persist")
         let duration = 8.091416
         precondition(read(a: shown(0),b: shown(duration),a: 0,b: nil,duration: duration) == .unchanged,"Tabbing through an untouched whole-clip range must change nothing")
         precondition(read(a: shown(1.23456),b: shown(4.56789),a: 1.23456,b: 4.56789,duration: duration) == .unchanged,"Tabbing through an untouched phrase must change nothing")

@@ -1,7 +1,7 @@
 import AppKit
 
 /// A task chooser in the main window, not a blocking tour or a new data store.
-final class PracticeStartView: StudioStartSurface {
+final class PracticeStartView: StudioSurface {
     unowned let app: PlayerApp
     let sectionTitle = NSTextField(wrappingLabelWithString: "")
     let sectionDetail = NSTextField(wrappingLabelWithString: "")
@@ -13,22 +13,21 @@ final class PracticeStartView: StudioStartSurface {
 
     init(app: PlayerApp) {
         self.app = app
-        super.init(frame: .zero)
+        super.init(GLoopTheme.canvas)
         func text(_ value: String, size: CGFloat = 13, weight: NSFont.Weight = .regular) -> NSTextField {
             let field = NSTextField(wrappingLabelWithString: value)
             field.font = .systemFont(ofSize: size,weight: weight); field.textColor = GLoopTheme.text
             return field
         }
-        func action(_ control: NSButton, _ title: String, _ selector: Selector) -> NSButton {
+        func action(_ control: NSButton, _ title: String, _ selector: Selector) {
             control.title = title; control.target = app; control.action = selector; control.bezelStyle = .rounded
-            return control
         }
         sectionTitle.font = .systemFont(ofSize: 18,weight: .semibold); sectionTitle.textColor = GLoopTheme.text
         sectionDetail.font = .systemFont(ofSize: 13); sectionDetail.textColor = GLoopTheme.muted
         sessionDetail.font = .systemFont(ofSize: 13); sessionDetail.textColor = GLoopTheme.muted
         action(primary,"Play this section",#selector(PlayerApp.startSection)); primary.controlSize = .large
         primary.heightAnchor.constraint(equalToConstant: 36).isActive = true
-        action(choose,"Choose another section…",#selector(PlayerApp.chooseStartSection))
+        action(choose,"Choose another section…",#selector(PlayerApp.showLibrary))
         action(session,"Set up a session…",#selector(PlayerApp.startGuided))
         let recorder = app.button("Open recorder…",#selector(PlayerApp.startRecorder))
         let player = app.button("Go to player",#selector(PlayerApp.browsePlayer))
@@ -83,19 +82,14 @@ final class PracticeStartView: StudioStartSurface {
     }
 }
 
-class StudioStartSurface: NSView {
-    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
-    override func draw(_ dirtyRect: NSRect) { GLoopTheme.canvas.setFill(); bounds.fill() }
-}
-
 extension PlayerApp {
     var showStartOnLaunch: Bool { appDefaults.object(forKey: "showStartOnLaunch") as? Bool ?? true }
     var startClip: Clip? { selected ?? clips.first(where: { $0.path == saved.lastPath }) ?? clips.first }
     var isShowingStart: Bool { startView?.isHidden == false }
     var shouldShowStartAtLaunch: Bool {
-        if smoke || measuring || switchTiming { return false }
+        if smoke || measuring { return false }
         if uiTest { return ProcessInfo.processInfo.arguments.contains("--ui-test-start") }
-        return showStartOnLaunch && pendingFiles.isEmpty
+        return showStartOnLaunch && pendingFile == nil
     }
     func installStartView(in root: NSView) {
         let view = PracticeStartView(app: self); startView = view
@@ -135,16 +129,11 @@ extension PlayerApp {
             if selected?.path == clip.path { togglePlay() }
         } else if !isPlaying { togglePlay() }
     }
-    @objc func chooseStartSection() {
-        showLibrary()
-    }
     @objc func startGuided() {
         browsePlayer(); showGuidedPractice()
     }
     @objc func startRecorder() {
-        let clip = startClip
-        leaveStart()
-        if selected == nil, let clip, FileManager.default.fileExists(atPath: clip.path) { load(clip) }
+        browsePlayer()
         showTakes()
         if selected == nil { takesWindow?.mode.selectItem(at: 1); takesWindow?.modeChanged() }
     }

@@ -18,7 +18,11 @@ and repeat it at your chosen speed.
 - Local practice time, completed loops, speed history and manual clean marks with Undo.
 - Optional ACP agent connection for trim suggestions, with opt-in loop audio sharing.
 - Export the current loop to a separate MP4 at original speed and pitch.
-- Record & Compare (3.9 development build): USB guitar takes, local comparison, trimmed audio/video export and experimental single-note trainers.
+- Join consecutive sections and practice transitions in one loop.
+- Follow a 10- or 20-minute routine and compare five self-rated takes.
+- Choose **After clean plays** to gain one percentage point after five clean marks.
+- Record a guitar take over USB, compare it with the reference and export audio or MP4.
+- Try experimental pitch and timing feedback with single-note trainers.
 - Dark, light and system appearance.
 - Paste a YouTube link (⌘V, ⌘L or File → Open YouTube Link…, or drop it on the
   video) to download the video into the library and loop it. A link with a time
@@ -28,7 +32,7 @@ and repeat it at your chosen speed.
 
 ## Download
 
-Download [GLoop 3.5.1 for Apple Silicon](https://github.com/natluenthaisong/GLoop/releases/latest) as a disk image, open it and drag GLoop into Applications.
+Download [GLoop 3.11.2 for Apple Silicon](https://github.com/natluenthaisong/GLoop/releases/latest) as a disk image, open it and drag GLoop into Applications.
 It includes direct YouTube links, the waveform editor, pitch shifting, practice
 stats, keyboard-first section finding, in-app updates and optional AI trim.
 The Mac app is Developer ID signed and notarized by Apple, so it opens normally
@@ -90,7 +94,7 @@ An optional local library JSON can be supplied with `--library Library.local.jso
 It is an array of objects with `title`, `song`, absolute `path`, and `duration`
 (in seconds) fields. Local libraries and media are excluded by `.gitignore`.
 
-## Getting started (3.11 development build)
+## Getting started
 
 On the **Start practicing** screen, choose **Play this section** (or press
 **Return**) to play the remembered section with its saved settings. Choose
@@ -107,8 +111,7 @@ record and compare a take. Without a video, the recorder opens a built-in traine
 Choose **Go to player** to skip Start, or uncheck **Show this screen when GLoop
 opens** to skip it on later launches. **Start** in the library or **⌘1** returns
 to the screen and pauses playback. **⌘F** searches sections, **⌘K** opens Practice
-Session, and **⌘R** opens Record & Compare. These instructions describe the local
-development build; the public download above remains the existing release.
+Session, and **⌘R** opens Record & Compare.
 
 ### Find a section in the Library
 
@@ -373,7 +376,7 @@ as a backup. Guided practice uses no microphone, account or network service; Rec
 
 Guided-practice model/persistence checks: `dist/GLoop.app/Contents/MacOS/GLoop --guided-test`.
 
-## Record & Compare (3.9 development build)
+## Record & Compare
 
 Press **⌘R** or choose **View → Record & Compare…**. Select **Current video phrase**
 to use the player’s A–B range, speed and pitch. Choose your USB guitar input in
@@ -488,5 +491,4 @@ Preferences then use a separate domain named after that folder instead of
 configuration in `build.py`.
 
 USB capture has been checked with an idle amp, not a human performance. Human
-playing accuracy remains unverified. The public download section describes the
-existing release; these 3.9 features are in the local development build.
+playing accuracy remains unverified.

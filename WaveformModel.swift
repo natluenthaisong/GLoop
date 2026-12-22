@@ -41,8 +41,8 @@ struct WaveformScale {
         lower = max(0,a-padding); upper = min(duration,b+padding)
     }
     static func selection(_ from: Double,_ to: Double,duration: Double) -> (Double,Double)? {
-        guard from.isFinite, to.isFinite, duration.isFinite, duration >= 0.16 else { return nil }
+        guard from.isFinite, to.isFinite, duration.isFinite, duration >= MarkerEdit.minimum else { return nil }
         let a = max(0,min(duration,min(from,to))), b = max(0,min(duration,max(from,to)))
-        return b-a >= 0.16 ? (a,b) : nil
+        return MarkerEdit.valid(start: a, end: b) ? (a,b) : nil
     }
 }

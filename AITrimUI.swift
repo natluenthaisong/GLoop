@@ -156,13 +156,14 @@ final class AITrimWindow: NSWindowController, NSWindowDelegate {
         guard let app, let (context,proposal) = proposed, context.clipID == app.audioRequest else { notice.stringValue = "This suggestion belongs to another clip. Ask again."; return }
         do { try proposal.validate(duration:app.duration) } catch { notice.stringValue = error.localizedDescription; return }
         undoRange = (app.audioRequest,app.prefs.a,app.prefs.b,app.prefs.looping,proposal)
-        app.prefs.a = proposal.start; app.prefs.b = proposal.end; app.prefs.looping = true; app.markersChanged()
+        app.applyLoop(a: proposal.start, b: proposal.end, repeating: true)
         proposed = nil; notice.stringValue = "Loop applied. Press Play in GLoop to listen; the source video is unchanged."; refresh()
     }
     @objc func undoLoop() {
         guard let app, let old = undoRange, old.0 == app.audioRequest else { return }
         guard app.prefs.a == old.4.start && app.prefs.b == old.4.end else { undoRange = nil; notice.stringValue = "The loop was edited after applying this suggestion. Your newer markers were kept."; refresh(); return }
-        app.prefs.a = old.1; app.prefs.b = old.2; app.prefs.looping = old.3; app.markersChanged(); undoRange = nil
+        app.applyLoop(a: old.1, b: old.2, repeating: old.3)
+        undoRange = nil
         notice.stringValue = "Previous loop restored."; refresh()
     }
     @objc func exportLoop() {

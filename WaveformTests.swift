@@ -32,6 +32,8 @@ func waveformTests() throws {
     let clipped = WaveformScale.selection(-1,30,duration: 20)!
     precondition(clipped.0 == 0 && clipped.1 == 20)
     precondition(WaveformScale.selection(1,1.1,duration: 20) == nil)
+    precondition(WaveformScale.selection(1.15,1,duration: 2) != nil)
+    precondition(WaveformScale.selection(1,1.149,duration: 2) == nil)
     precondition(WaveformScale.selection(.nan,2,duration: 20) == nil)
     // A peak summary stays small even for a full minute; PCM is not retained by the envelope.
     let large = AVAudioPCMBuffer(pcmFormat: format,frameCapacity: 48000*60)!

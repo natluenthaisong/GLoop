@@ -1,32 +1,54 @@
 import Foundation
 
-/// Text is normalized once per library refresh, not once per keystroke.
-struct LibraryIndex {
-    let clips: [Clip]
-    private let text: [String: String]
-    init(_ clips: [Clip]) {
-        self.clips = clips.sorted {
-            if $0.song != $1.song { return $0.song.localizedStandardCompare($1.song) == .orderedAscending }
-            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-        }
-        text = clips.reduce(into: [:]) { $0[$1.path] = Self.fold($1.song + " " + $1.title) }
+/// One snapshot for both library views. The sidebar follows import order, while
+/// the browser sorts sections naturally. Empty searches need no text processing.
+final class LibraryIndex {
+    private let clips: [Clip]
+    private lazy var sorted = clips.sorted {
+        if $0.song != $1.song { return $0.song.localizedStandardCompare($1.song) == .orderedAscending }
+        return $0.title.localizedStandardCompare($1.title) == .orderedAscending
     }
-    static func fold(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive,.diacriticInsensitive,.widthInsensitive],locale: Locale(identifier: "en_US_POSIX"))
-            .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
+    private lazy var text = clips.reduce(into: [String: String]()) {
+        $0[$1.path] = Self.fold($1.song + " " + $1.title)
     }
-    static func matches(_ clip: Clip, query: String) -> Bool {
-        let haystack = fold(clip.song + " " + clip.title)
-        return fold(query).split(separator: " ").allSatisfy { haystack.contains($0) }
+    private lazy var byPath = Dictionary(clips.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+    private(set) lazy var songs = Set(clips.map(\.song)).sorted()
+    private static let locale = Locale(identifier: "en_US_POSIX")
+    private static let separators = CharacterSet.alphanumerics.inverted
+
+    init(_ clips: [Clip]) { self.clips = clips }
+
+    private static func fold(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: locale)
+            .components(separatedBy: separators).filter { !$0.isEmpty }.joined(separator: " ")
     }
-    func results(query: String, scope: Int, favorites: Set<String>, recent: [String]) -> [Clip] {
+
+    private func matching(_ candidates: [Clip], query: String) -> [Clip] {
+        guard !query.isEmpty else { return candidates }
         let words = Self.fold(query).split(separator: " ")
-        let ranks = recent.enumerated().reduce(into: [String:Int]()) { if $0[$1.element] == nil { $0[$1.element] = $1.offset } }
-        let result = clips.filter { clip in
-            (scope != 1 || favorites.contains(clip.path)) && (scope != 2 || ranks[clip.path] != nil) &&
-            words.allSatisfy { (text[clip.path] ?? "").contains($0) }
+        guard !words.isEmpty else { return candidates }
+        return candidates.filter { clip in
+            let label = text[clip.path] ?? ""
+            return words.allSatisfy { label.contains($0) }
         }
-        return scope == 2 ? result.sorted { ranks[$0.path,default: Int.max] < ranks[$1.path,default: Int.max] } : result
+    }
+
+    func sidebar(query: String, song: String?) -> [Clip] {
+        let candidates = song.map { name in clips.filter { $0.song == name } } ?? clips
+        return matching(candidates, query: query)
+    }
+
+    func results(query: String, scope: Int, favorites: Set<String>, recent: @autoclosure () -> [String]) -> [Clip] {
+        switch scope {
+        case 1:
+            return matching(sorted.filter { favorites.contains($0.path) }, query: query)
+        case 2:
+            var seen = Set<String>()
+            let ordered = recent().filter { seen.insert($0).inserted }.compactMap { byPath[$0] }
+            return matching(ordered, query: query)
+        default:
+            return matching(sorted, query: query)
+        }
     }
 }
 
@@ -45,5 +67,9 @@ func libraryIndexTests() {
     precondition(paths("solo",1,["/2"]).isEmpty)
     precondition(paths("riff",2,[],["/10","/solo","/2"]) == ["/10","/2"])
     precondition(LibraryIndex([]).results(query: "",scope: 0,favorites: [],recent: []).isEmpty)
+    precondition(index.sidebar(query: "ＲＩＦＦ  puppets", song: nil).map(\.path) == ["/10", "/2"])
+    precondition(index.sidebar(query: "verse", song: "Cliffs of Döver").isEmpty)
+    precondition(index.sidebar(query: " · ", song: nil) == clips)
+    precondition(index.sidebar(query: "dover", song: "Cliffs of Döver") == [clips[2]])
     print("PASS: multiword search, case/diacritic folding, natural section order, favorites, recent ordering/deduplication, combined filters and empty library")
 }

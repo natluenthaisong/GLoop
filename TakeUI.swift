@@ -42,10 +42,13 @@ final class TakeWaveView: NSView {
                 (name as NSString).draw(at: NSPoint(x: 4,y: center-7),withAttributes: [.font:NSFont.systemFont(ofSize: 11),.foregroundColor:GLoopTheme.muted])
                 GLoopTheme.accent.setStroke(); let path = NSBezierPath()
                 // Keep an idle interface's noise near the baseline instead of magnifying it.
-                let scale = max(0.01,values.map { abs($0) }.max() ?? 1)
+                var peak: Float = 0.01
+                for v in values { peak = max(peak,abs(v)) }
+                let scale = values.isEmpty ? Float(1) : peak
                 for x in 0..<width where !values.isEmpty {
                     let lo = x*values.count/width, hi = min(values.count,max(lo+1,(x+1)*values.count/width))
-                    let p = values[lo..<hi].map { abs($0) }.max() ?? 0
+                    var p: Float = 0
+                    for i in lo..<hi { p = max(p,abs(values[i])) }
                     let h = max(0.5,CGFloat(p/scale)*30)
                     path.move(to: NSPoint(x: CGFloat(88+x),y: center-h)); path.line(to: NSPoint(x: CGFloat(88+x),y: center+h))
                 }
@@ -168,7 +171,7 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
         RunLoop.main.add(clock,forMode: .common); timer = clock
     }
     required init?(coder: NSCoder) { fatalError() }
-    deinit { deviceObservers.forEach(NotificationCenter.default.removeObserver) }
+    deinit { timer?.invalidate(); deviceObservers.forEach(NotificationCenter.default.removeObserver) }
     var hasWork: Bool { phase.isWorking }
     /// The recording input went away or stopped delivering audio. Keep what was played, or drop a take that had not started.
     func inputLost(_ reason: String) {
@@ -263,7 +266,7 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
                 else { throw TakeError(message: "Wait for the video's audio to finish loading.") }
                 try TakePCM.write(pcm,to: folder.appendingPathComponent("reference.wav")); return pcm
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [self] in
                 // Cancelled while rendering: the reference may have been written after the cancel cleaned up.
                 guard self.generation == token else { Self.discardUnsaved(folder); return }
                 do {
@@ -275,12 +278,11 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
                     if let path = take.sourcePath { self.video.open(URL(fileURLWithPath: path)); self.video.setVolume(0); self.video.seek(a); self.video.setRate(Float(rate)) }
                     self.chartView.chart = chart; self.chartView.speed = rate; self.chartView.seconds = 0; self.chartView.report = nil
                     let capture = GuitarCapture(); self.capture = capture
-                    // Held by the capture, which is released when the take ends.
-                    capture.onFailure = { [weak capture] error in
-                        guard let capture, self.capture === capture else { return }
+                    capture.onFailure = { [weak self, weak capture] error in
+                        guard let self, let capture, self.capture === capture else { return }
                         self.inputLost(error.localizedDescription)
                     }
-                    capture.meter = { [weak self] peak,_ in
+                    capture.meter = { [weak self] peak in
                         guard let self else { return }; self.lastSignal = GuitarCapture.hostNow
                         self.meter.doubleValue = Double(peak); self.meterText.stringValue = peak>0 ? String(format: "%.0f dBFS%@",20*log10(Double(peak)),peak>=0.99 ? " · clipping" : "") : "No signal"
                     }
@@ -300,6 +302,7 @@ final class TakesWindow: NSWindowController, NSWindowDelegate {
         }
     }
     func tick() {
+        guard hasWork || window?.isVisible == true else { return }
         if let limit = phase.deadline, let message = phase.stuckMessage, GuitarCapture.hostNow-phaseStarted>limit {
             // Waiting phases report themselves instead of staying in preparation without a word.
             if phase.isPreparing { cancelPreparation(message) } else if phase == .saving { abandonSave(message) }

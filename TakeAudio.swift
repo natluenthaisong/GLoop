@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Accelerate
 import CoreMedia
 
 struct TakeError: LocalizedError {
@@ -133,14 +134,29 @@ enum TakePCM {
         Swift.stride(from: 0,to: Int(pcm.frameLength),by: step).map { (pcm.floatChannelData![0][$0]+pcm.floatChannelData![1][$0])*0.5 }
     }
     static func mix(_ guitar: AVAudioPCMBuffer, reference: AVAudioPCMBuffer?, gain: Double = 1) -> AVAudioPCMBuffer {
-        let out = empty(seconds: Double(guitar.frameLength)/rate)
-        var peak: Float = 0
-        for c in 0..<2 { for i in 0..<Int(out.frameLength) {
-            let r: Float = reference.map { i < $0.frameLength ? $0.floatChannelData![c][i]*0.45 : 0 } ?? 0
-            let v = guitar.floatChannelData![c][i]*Float(gain)+r
-            out.floatChannelData![c][i] = v; peak = max(peak,abs(v))
-        } }
-        if peak > 0.95 { for c in 0..<2 { for i in 0..<Int(out.frameLength) { out.floatChannelData![c][i] *= 0.95/peak } } }
+        let count = Int(guitar.frameLength)
+        guard count > 0 else { return empty(seconds: 0) }
+        let out = AVAudioPCMBuffer(pcmFormat: format,frameCapacity: guitar.frameLength)!
+        out.frameLength = guitar.frameLength
+        var g = Float(gain), refGain: Float = 0.45, peak: Float = 0
+        let refCount = min(count,Int(reference?.frameLength ?? 0))
+        for c in 0..<2 {
+            let src = guitar.floatChannelData![c], dst = out.floatChannelData![c]
+            vDSP_vsmul(src,1,&g,dst,1,vDSP_Length(count))
+            if let reference, refCount > 0 {
+                vDSP_vsma(reference.floatChannelData![c],1,&refGain,dst,1,dst,1,vDSP_Length(refCount))
+            }
+            var channelPeak: Float = 0
+            vDSP_maxmgv(dst,1,&channelPeak,vDSP_Length(count))
+            peak = max(peak,channelPeak)
+        }
+        if peak > 0.95 {
+            var scale = 0.95/peak
+            for c in 0..<2 {
+                let dst = out.floatChannelData![c]
+                vDSP_vsmul(dst,1,&scale,dst,1,vDSP_Length(count))
+            }
+        }
         return out
     }
 }
@@ -187,7 +203,7 @@ final class GuitarCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
     private var started: ((Result<Double,Error>) -> Void)?
     private var meterAt = 0.0
     private var runtimeObserver: NSObjectProtocol?
-    var meter: ((Float,Float?) -> Void)?
+    var meter: ((Float) -> Void)?
     /// Called on the main thread when capture fails after audio had started arriving: the input was
     /// unplugged, dropped samples, or the session reported an error. Nothing more is written after it.
     var onFailure: ((Error) -> Void)?
@@ -200,7 +216,12 @@ final class GuitarCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
         }
     }
     deinit { if let runtimeObserver { NotificationCenter.default.removeObserver(runtimeObserver) } }
-    static func devices() -> [AVCaptureDevice] { AVCaptureDevice.devices(for: .audio) }
+    static func devices() -> [AVCaptureDevice] {
+        let types: [AVCaptureDevice.DeviceType]
+        if #available(macOS 14.0, *) { types = [.microphone, .external] }
+        else { types = [.builtInMicrophone, .externalUnknown] }
+        return AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .audio, position: .unspecified).devices
+    }
     static var hostNow: Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
     func start(device: AVCaptureDevice, url: URL, completion: @escaping (Result<Double,Error>) -> Void) {
         queue.async {
@@ -255,7 +276,7 @@ final class GuitarCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
             meterAt = time
             var peak: Float = 0
             for c in 0..<Int(format.channelCount) { for i in 0..<count { peak = max(peak,abs(channels[c][i])) } }
-            DispatchQueue.main.async { [weak self] in self?.meter?(peak,nil) }
+            DispatchQueue.main.async { [weak self] in self?.meter?(peak) }
         }
     }
     func stop(completion: @escaping (Result<Double,Error>) -> Void) {

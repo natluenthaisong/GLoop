@@ -47,8 +47,10 @@ struct SectionJoinPlan {
         }
         clips = range
     }
-    static func sections(in clips: [Clip], song: String) -> [Clip] {
-        clips.filter { $0.song == song && $0.joinedFrom == nil }
+    /// Preserve the sidebar order within each song and exclude existing joins.
+    static func joinableSongs(in clips: [Clip]) -> [String: [Clip]] {
+        Dictionary(grouping: clips.filter { $0.joinedFrom == nil }, by: \.song)
+            .filter { $0.value.count > 1 }
     }
 }
 

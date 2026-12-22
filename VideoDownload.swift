@@ -96,9 +96,6 @@ final class VideoDownload {
         }
         return nil
     }
-    static func duration(_ url: URL) throws -> Double {
-        try NativeAudio.duration(url)
-    }
     static func reuseTest() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("GLoop-download-test-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

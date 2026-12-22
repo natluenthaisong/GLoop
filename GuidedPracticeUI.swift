@@ -124,7 +124,7 @@ extension PlayerApp {
         return value.valid ? value : nil
     }
     func setupGuidedPractice() {
-        guidedStore = GuidedPracticeStore(url: uiTest || smoke || measuring ? nil : support.appendingPathComponent("GuidedPractice.json"))
+        guidedStore = GuidedPracticeStore(url: isDiagnosticRun ? nil : support.appendingPathComponent("GuidedPractice.json"))
         guided.data = guidedStore.load()
     }
     func persistGuided() { if guided.changed, guidedStore?.save(guided.data) == true { guided.changed = false } }
